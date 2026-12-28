@@ -49,7 +49,10 @@ scipy==1.18.0
 # Web & Tools
 requests==2.34.2
 beautifulsoup4==4.15.0
-duckduckgo-search==6.4.2
+# Main-content extraction for fetched pages (src/internet/fetch.py). Pulls in
+# lxml, courlan, htmldate (+ dateparser) -- all publish cp313 Windows wheels.
+trafilatura==2.4.0
+ddgs==9.16.1
 
 # Config & Schemas
 pyyaml==6.0.3

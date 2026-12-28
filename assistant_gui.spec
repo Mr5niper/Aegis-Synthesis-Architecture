@@ -85,15 +85,22 @@ llama_datas = collect_data_files('llama_cpp')
 # Bundling them copied ~6GB into every build for no benefit, since the app
 # reads/writes them next to the executable. BUILD_EXE.bat creates empty
 # 'models' and 'data' folders and copies config.yaml beside the exe.
-datas = [('config.yaml','.')] + llama_datas
+# trafilatura reads trafilatura/settings.cfg at import time (and ships a
+# data/ folder); without these the frozen app's page extraction fails.
+trafilatura_datas = collect_data_files('trafilatura')
+
+datas = [('config.yaml','.')] + llama_datas + trafilatura_datas
 binaries = list(llama_binaries)
 hiddenimports = [
     'sentence_transformers','torch','transformers','scipy','sklearn',
-    'duckduckgo_search','bs4','pydantic.v1','yaml','gradio','fastapi','uvicorn',
+    'ddgs','primp','bs4','trafilatura','pydantic.v1','yaml','gradio','fastapi','uvicorn',
     'websockets','nacl','nacl.public','nacl.signing','nacl.bindings',
     'pyperclip','pygetwindow','pyrect',
     'anyio','starlette','nacl.utils','sniffio','llama_cpp',
 ] + src_submodules
+# ddgs finds its search engines at runtime (pkgutil.iter_modules), which
+# PyInstaller cannot see, so list them explicitly or the exe has no engines.
+hiddenimports += collect_submodules('ddgs.engines')
 
 for _pkg in ('gradio', 'gradio_client', 'safehttpx', 'groovy'):
     _d, _b, _h = collect_all(_pkg)

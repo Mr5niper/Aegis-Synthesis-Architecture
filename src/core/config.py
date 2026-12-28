@@ -26,6 +26,11 @@ class AssistantConfig(BaseModel):
     # opened. This is the checkbox in the Web Access panel; it is the single
     # thing that decides the mode, independent of what the domain list contains.
     allow_all_web: bool = False
+    # Web page cache lifetimes, in minutes. fetch_url / ingest_url use
+    # web_cache_ttl_min; research_web uses the shorter research_cache_ttl_min so
+    # answers built from search results do not go stale.
+    web_cache_ttl_min: int = 720
+    research_cache_ttl_min: int = 60
     # Which search backend research_web uses. "tavily" is the default because it
     # works out of the box in keyless mode (no key needed, rate-limited) and is
     # far more reliable than keyless DuckDuckGo, which aggressively rate-limits

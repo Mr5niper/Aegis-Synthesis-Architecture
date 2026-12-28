@@ -1,8 +1,8 @@
 # src/internet/search.py
 #
 # Web search with a selectable provider. Two are built in:
-#   - "duckduckgo": keyless (duckduckgo_search package). Works with no setup but
-#     is frequently rate-limited (HTTP 202) for automated queries.
+#   - "duckduckgo": keyless (ddgs package, the renamed duckduckgo_search). Works
+#     with no setup but is frequently rate-limited for automated queries.
 #   - "tavily": Tavily API (https://tavily.com). Works in TWO modes:
 #       * keyless (no key set): uses Tavily's public keyless access, which needs
 #         no signup but is rate-limited. Supports search only.
@@ -26,16 +26,20 @@ import urllib.error as _urlerr
 
 # DuckDuckGo import diagnostics: if this fails, keyless search silently returns
 # nothing, so make the reason visible rather than hiding it behind DDGS = None.
+# The package was renamed from duckduckgo_search to ddgs; the old name no
+# longer works against DuckDuckGo.
 DDGS = None
+DDGSException = Exception
 _IMPORT_ERROR = None
 try:
-    from duckduckgo_search import DDGS as _DDGS
+    from ddgs import DDGS as _DDGS
+    from ddgs.exceptions import DDGSException
     DDGS = _DDGS
 except Exception as _e:  # noqa: BLE001
     _IMPORT_ERROR = _e
-    print(f"[search] FAILED to import duckduckgo_search: {type(_e).__name__}: {_e}")
+    print(f"[search] FAILED to import ddgs: {type(_e).__name__}: {_e}")
     print("[search] Keyless DuckDuckGo search will not work until this import "
-          "succeeds. Check that 'duckduckgo_search' is installed in the venv.")
+          "succeeds. Check that 'ddgs' is installed in the venv.")
 
 _TAVILY_URL = "https://api.tavily.com/search"
 
@@ -61,8 +65,10 @@ def _tavily_print_envelope(body) -> None:
 
 
 class WebSearch:
-    # DuckDuckGo backends valid in duckduckgo_search 6.4.2: api, html, lite.
-    _BACKENDS = ("api", "html", "lite")
+    # ddgs text backends to try, in order: DuckDuckGo itself, then "auto"
+    # (ddgs metasearch across several engines), which still answers when
+    # DuckDuckGo alone is rate-limiting this IP.
+    _BACKENDS = ("duckduckgo", "auto")
 
     def __init__(self, retries: int = 2, pause_sec: float = 1.5):
         self.retries = retries
@@ -109,6 +115,9 @@ class WebSearch:
             "query": query,
             "max_results": max(1, int(max_results)),
             "search_depth": "basic",
+            # Ask Tavily for each result's cleaned page text, so research_web
+            # can use it instead of fetching the same page again.
+            "include_raw_content": "text",
         }).encode("utf-8")
         req = _urlreq.Request(_TAVILY_URL, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
@@ -155,16 +164,19 @@ class WebSearch:
                 "title": r.get("title") or "",
                 "url": r.get("url") or "",
                 "snippet": r.get("content") or "",
+                # Full page text from Tavily ("" if it did not send any).
+                "raw_content": r.get("raw_content") or "",
             })
             if len(rows) >= max_results:
                 break
-        print(f"[search] tavily ({mode}) -> {len(rows)} results")
+        with_raw = sum(1 for r in rows if r["raw_content"])
+        print(f"[search] tavily ({mode}) -> {len(rows)} results ({with_raw} with page text)")
         return rows
 
     # ---- DuckDuckGo -------------------------------------------------------
     def _search_duckduckgo(self, query: str, max_results: int) -> list:
         if DDGS is None:
-            print(f"[search] cannot search: duckduckgo_search import failed "
+            print(f"[search] cannot search: ddgs import failed "
                   f"earlier ({_IMPORT_ERROR!r})")
             return []
         print(f"[search] provider=duckduckgo query={query!r} max_results={max_results}")
@@ -193,13 +205,24 @@ class WebSearch:
 
     def _ddg_backend(self, query: str, max_results: int, backend: str) -> list:
         out = []
-        with DDGS() as ddg:
-            for r in ddg.text(query, max_results=max_results, backend=backend):
-                out.append({
-                    "title": r.get("title") or "",
-                    "url": r.get("href") or r.get("url") or "",
-                    "snippet": r.get("body") or r.get("snippet") or "",
-                })
-                if len(out) >= max_results:
-                    break
+        try:
+            with DDGS() as ddg:
+                # Ask for a few extra: rows without an absolute URL are dropped below.
+                hits = ddg.text(query, max_results=max_results + 3, backend=backend)
+        except DDGSException as e:
+            # ddgs raises (instead of returning []) when nothing was found.
+            if str(e).startswith("No results found"):
+                return []
+            raise
+        for r in hits or []:
+            url = r.get("href") or r.get("url") or ""
+            if not url.lower().startswith(("http://", "https://")):
+                continue  # some engines return relative redirect links
+            out.append({
+                "title": r.get("title") or "",
+                "url": url,
+                "snippet": r.get("body") or r.get("snippet") or "",
+            })
+            if len(out) >= max_results:
+                break
         return out

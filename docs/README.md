@@ -22,7 +22,8 @@ There are two ways to use Aegis:
 - Private by design: conversations and data are stored locally on your PC.
 - RAG knowledge base with semantic search, and a consent-based memory system
   that asks before saving facts about you.
-- Web access you control from the app: off until you turn it on, then a choice of search provider (Tavily works with no key) and either all sites or a domain allow list you set.
+- Web access you control from the app: off at every launch until you turn it on, then a choice of search provider (Tavily works with no key) and either all sites or a domain allow list you set. Paste a link or a site name such as `python.org` and Aegis reads that page; it never opens addresses on your own PC or local network. Answers that used the web end with a list of the pages actually read.
+- Remembers long conversations: older turns are condensed into a short summary, and facts you state (names, numbers, decisions) are kept in view, with this upkeep done in the background while you are idle.
 - Optional proactive suggestions and secure peer-to-peer collaboration
   (both off by default).
 - Runs as a single Windows executable, or from source on Windows, macOS, or
@@ -120,7 +121,8 @@ Things to try:
 - "Hello"
 - "What is 23 * 456?"
 - "What is the latest stable version of Python?" (turn on web access, then it can search the web)
-- "Remember that my favorite color is blue" (it asks before saving facts)
+- "My favorite color is blue", then later "What is my favorite color?" (it keeps
+  what you told it in mind for the rest of the conversation)
 
 ### Two models
 
@@ -139,7 +141,7 @@ and loads the other, which takes a few seconds. Your conversation carries over.
 
 Open `config.yaml` (next to the exe) in any text editor like Notepad. It controls
 things such as which web sites the assistant may visit, whether background
-suggestions are on, and how many reasoning steps it takes. Save the file and
+suggestions are on, and how long a web lookup may take. Save the file and
 restart `Aegis.exe` for changes to take effect.
 
 You do not need to touch this file to use Aegis; the defaults work out of the box.
@@ -152,9 +154,11 @@ in the `data` folder on your PC, and nothing is sent to any company.
 The only time Aegis reaches the internet on its own is:
 
 - the one-time model download on first run, and
-- web searches, but only when web access is turned on (it is off at each start),
-  only when a question needs current information, and only to the sites you allow
-  in the Web Access panel.
+- web lookups, but only when web access is turned on (it is off at each start),
+  and only when a question needs current information or you give it a link or
+  site name. Your search words go to the search provider you picked in the Web
+  Access panel (with DuckDuckGo, also to other public search engines when
+  DuckDuckGo is busy), and pages are read only from the sites you allow there.
 
 ## Troubleshooting
 

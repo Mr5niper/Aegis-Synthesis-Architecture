@@ -21,7 +21,6 @@ from .memory.vector_store import LiteVectorStore
 from .memory.conversation_store import ConversationMemory
 from .memory.graph_crdt import LWWGraph
 from .memory.inbox import MemoryInbox
-from .memory.context_manager import ContextWindow # For Agent
 
 from .learning.lora_trainer import LoRATrainer
 from .learning.style_adapter import StyleAdapter
@@ -288,7 +287,6 @@ def main():
     mem = ConversationMemory(cfg.paths.conversation_db)
     graph = LWWGraph(cfg.paths.memory_graph_db)
     inbox = MemoryInbox(cfg.paths.inbox_db)
-    # context_window = ContextWindow(...)  # available if needed; get_active() is now async
 
     peer_id = f"agent-{uuid.uuid4().hex[:6]}"
     ed_sk, ed_vk = load_or_create_keys(peer_id, cfg.paths.keys_dir)

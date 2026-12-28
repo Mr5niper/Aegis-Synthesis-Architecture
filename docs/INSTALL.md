@@ -173,9 +173,10 @@ ggml_vulkan: Found 1 Vulkan devices:
 [ctx] GPU sizing by VRAM: ... => n_ctx=...
 [model:default] planned n_ctx=... n_gpu_layers=-1 (loads on first use)
 llama_new_context_with_model: n_ctx_per_seq (4096) < n_ctx_train (131072)
-Impersonate 'safari_15.3' does not exist, using 'random'
 ```
-The `ggml_vulkan`, `[hardware]`, `[ctx]`, and `[model:...]` lines report the detected hardware and how the context size was chosen; `n_gpu_layers=-1` means all layers were offloaded to the GPU (0 means CPU). The `n_ctx_per_seq` line is informational. The last line comes from the search library's HTTP layer picking a browser profile and is harmless.
+The `ggml_vulkan`, `[hardware]`, `[ctx]`, and `[model:...]` lines report the detected hardware and how the context size was chosen; `n_gpu_layers=-1` means all layers were offloaded to the GPU (0 means CPU). The `n_ctx_per_seq` line is informational.
+
+During chat the console also prints `[web?]` (the web decision and lookup), `[search]` (provider results; with DuckDuckGo, `backend=duckduckgo ... 0 results` followed by `backend=auto` is the normal fallback), `[ctx]` (history trimmed to fit the context window) and `[mem]` (background summary and fact updates) lines. They are diagnostic only.
 
 ---
 
@@ -189,11 +190,12 @@ The `ggml_vulkan`, `[hardware]`, `[ctx]`, and `[model:...]` lines report the det
 
 ### Available Tools
 
-Aegis can use these automatically through its ReAct loop:
+With web access on, the chat uses the web tools automatically: a message with a link or a site name (for example `python.org`) reads that page with fetch_url, and a question that needs current information is searched and the top results read with research_web. The other tools in the table are registered, but the chat does not call them on its own (it reads the knowledge base directly on turns that look something up); a collaboration session may call kb_query, fetch_url and search_web.
 
 | Tool | What it does | Example |
 |------|--------------|---------|
-| search_web | Searches the web | "What's the weather in Tokyo?" |
+| research_web | Searches the web and reads the top results | "What's the weather in Tokyo?" |
+| search_web | Returns a search result list | |
 | fetch_url | Retrieves webpage content | "Summarize https://example.com" |
 | calc | Safe math evaluation | "What's 15% of 380?" |
 | kb_add | Stores a fact in the knowledge base | "Remember that my birthday is June 15" |
@@ -217,7 +219,9 @@ Right sidebar:
 Use Good, Bad, or Needs Correction under each response. Good and Bad record quick feedback. Needs Correction reveals a box where you type the corrected answer; pressing Enter logs it to data/training/corrections.jsonl for later LoRA fine-tuning.
 
 ### Memory System
-Aegis uses consent-based memory. During chat it may distill facts about you. Those appear in the Memory Inbox as pending. You must approve them before they are stored and used in future conversations.
+Aegis uses consent-based memory. During chat it may distill facts about you (only when distill_facts is on, and only on turns that looked something up). Those appear in the Memory Inbox as pending. You must approve them before they are stored and used in future conversations.
+
+Separately, within a conversation Aegis keeps track of what was said. As many recent turns as fit the model's context are sent with each message. Older turns are condensed into a short summary, and facts you stated (names, numbers, dates, decisions, preferences) are pinned, up to 15 per conversation, with a newer value replacing an older one. This upkeep runs in the background only after 3 seconds of quiet and stops as soon as you send a message, so replies never wait for it.
 
 ### Proactive Agents
 Two background agents exist: Sentinel (clipboard and active-window suggestions) and Curator (periodic knowledge-base suggestions). They are disabled by default because they run the model in the background alongside the chat and add latency. They use whichever model is currently active.
@@ -352,9 +356,9 @@ models:
 Assistant:
 ```yaml
 assistant:
-  max_reasoning_steps: 5
-  tool_timeout_sec: 20
-  allow_web_search: true
+  max_reasoning_steps: 5     # still accepted, no longer used
+  tool_timeout_sec: 20       # a web search returns what it has read just before this
+  allow_web_search: true     # ignored at startup: web access always starts OFF
   proactive_enabled: false   # background agents off by default
   distill_facts: false       # default off; the fast path never distills regardless
   quiet_hours: [23, 7]       # list: [start_hour, end_hour]
@@ -363,6 +367,9 @@ assistant:
     - "wikipedia.org"
     - "pypi.org"
   allow_code_exec: false
+  # Optional, not in the shipped config.yaml (defaults shown):
+  web_cache_ttl_min: 720       # minutes a page read by fetch_url is reused
+  research_cache_ttl_min: 60   # minutes a page read by a web search is reused
 ```
 
 Thread count is chosen automatically from your CPU; it is not a per-model config key. Context size and GPU offload are also chosen automatically from your hardware at startup (ctx_size is a floor; n_gpu_layers: 0 means auto). The startup console prints `[hardware]` and `[ctx]` lines showing what was detected and chosen.

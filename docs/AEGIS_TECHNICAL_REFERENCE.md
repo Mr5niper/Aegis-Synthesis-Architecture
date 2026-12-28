@@ -43,8 +43,8 @@ ASA is designed for privacy, reliability, and extensibility. It treats a single 
 ## 3. High-Level Capabilities
 
 ### Chat Assistant
-- Local LLM with async token streaming, cancellation, and tool-use via JSON schema
-- Model-judged web access: a master switch (off each session) gates all internet use; when it is on, the model decides per message whether a live lookup is needed, writes its own date-aware search query from the conversation, and grounds answers in fetched page text
+- Local LLM with async token streaming, cancellation, and a grammar-constrained JSON web decision
+- Model-judged web access: a master switch (off each session) gates all internet use; when it is on, a pasted URL or bare domain is fetched directly, and otherwise one model call decides whether a live lookup is needed and writes its own date-aware search query from the conversation; answers are grounded in fetched page text
 
 ### RAG System
 - Lite SQLite vector store
@@ -61,7 +61,7 @@ ASA is designed for privacy, reliability, and extensibility. It treats a single 
 - Session-scoped delegation of tasks and shared context
 
 ### Memory
-- Conversation history (SQLite)
+- Conversation history (SQLite), fitted to the context window, with a rolling summary of older turns and pinned facts the user stated, maintained in the background only while the user is idle
 - CRDT LWW memory graph (distributed facts)
 - Memory Inbox requiring user approval, with an audit log
 
@@ -88,32 +88,31 @@ ASA is designed for privacy, reliability, and extensibility. It treats a single 
 
 #### Core (`src/core`)
 - `config.py`: Pydantic-driven configuration (models, assistant behavior, paths)
-- `llm_async.py`: Async wrapper around llama-cpp for the blocking API with a semaphore to avoid concurrency issues, providing generate and stream; also provides `unload()` (frees the model and its GPU/CPU memory after any in-flight inference) and `is_loaded()`
+- `llm_async.py`: Async wrapper around llama-cpp for the blocking API with a semaphore to avoid concurrency issues, providing generate (with an optional grammar) and stream; fits every chat prompt into the context window (see 5.1.2), folds the system message into the user turn for chat formats that drop it (Mistral), and also provides `unload()` (frees the model and its GPU/CPU memory after any in-flight inference) and `is_loaded()`
 - `model_manager.py`: Lazy, one-at-a-time model management. Holds model builders (not prebuilt instances) and keeps only the active model resident; builds it on first use and unloads it on switch. `get_active()` and `switch_model()` are async and serialized by a single swap lock so a switch cannot free a model a caller is about to use.
 - `policy.py`: Rate limiting, quiet hours, web domain allowlist
-- `prompt.py`/`schemas.py`: Prompt builders and pydantic schemas for tool-calls, events
+- `prompt.py`/`schemas.py`: The chat message builder (`build_answer_messages`) and pydantic schemas for tool-calls, events
 - `validate.py`: Configuration validation checks
 - `user_profile.py`: Personal preferences used in prompt augmentation
 
 #### Agent (`src/agent`)
-- `react_async.py`: ReAct loop using JSON tool calls, with incremental observation and final synthesis, streaming token output, Memory Inbox distillation
+- `react_async.py`: Chat orchestrator. Detects a URL or bare domain in the message, otherwise makes one grammar-constrained web decision call (search yes/no plus the query), runs the direct fetch or the research tool, and streams the grounded answer. Also owns conversation memory: budgeted history, the rolling summary, pinned user facts, and the idle-only background memory round. Optional Memory Inbox distillation.
 
 #### Memory (`src/memory`)
 - `vector_store.py`: SQLite + sentence-transformers embeddings; compact RAG with normalized cosine similarity
-- `conversation_store.py`: SQLite conversation storage
+- `conversation_store.py`: SQLite conversation storage: chat turns (with the web text each turn used), the per-session rolling summary, and the per-session pinned user facts
 - `graph_crdt.py`: LWW CRDT representing user facts, with SQLite persistence and application of CRDT ops
 - `inbox.py`: Memory Inbox pending approvals (SQLite)
-- `context_manager.py`: Token-aware conversation compression/summarization (heuristic)
 
 #### Tools (`src/tools`)
-- `registry_async.py`: Tool registry including now, calc (safe eval), search_web, fetch_url, kb_add, kb_query, ingest_url, code_exec (opt-in)
+- `registry_async.py`: Tool registry including now, calc (safe eval), search_web, research_web (search plus concurrent page reads into one source-numbered digest, returning partial results at its deadline), fetch_url, kb_add, kb_query, ingest_url, code_exec (opt-in)
 - `sandbox.py`: Best-effort Python sandbox (isolated process, posix resource limits if available)
 - `session_tools.py`: Session-sharing helpers (kept minimal)
 
 #### Internet (`src/internet`)
-- `search.py`: web search with a selectable provider (Tavily or DuckDuckGo); Tavily is the default and runs keyless (no API key), with an optional key for higher limits
-- `fetch.py`: Robust HTML fetch/clean with allowlist gating; a single fetched page is handed to the model as a large slice of real text rather than a keyword-trimmed passage
-- `cache.py`: SQLite-based response cache (WAL enabled)
+- `search.py`: web search with a selectable provider (Tavily or DuckDuckGo); Tavily is the default and runs keyless (no API key), with an optional key for higher limits, and returns each result's page text (`include_raw_content`) so research needs no second fetch. DuckDuckGo uses the `ddgs` package, trying the `duckduckgo` backend and then `auto` (ddgs metasearch across other public engines)
+- `fetch.py`: HTML fetch and main-content extraction. `check_url` blocks non-http(s) schemes, local/private addresses and hosts outside the allowlist; redirects are followed by hand (at most 5) and every hop is re-checked. Pages are read with a browser User-Agent (Wikipedia and Wikimedia hosts get `Aegis/<version> (local assistant)` instead, with no contact details), the text encoding is detected when the server sends no charset, and the main text is extracted with trafilatura (BeautifulSoup whole-page fallback). `extract_relevant` keeps the best-matching passages of a page for the research digest
+- `cache.py`: SQLite-based page cache (WAL enabled) with a per-lookup TTL; blocked or error results are never cached
 
 #### Mesh (`src/mesh`)
 - `p2p.py`: WebSocket-based P2P client with E2EE (box encryption), pubkey announce
@@ -171,34 +170,60 @@ ASA is designed for privacy, reliability, and extensibility. It treats a single 
 
 ## 5. Protocols and Data Flows
 
-### 5.1 Local Chat Flow (ReAct)
+### 5.1 Local Chat Flow
 
-1. User enters message in UI
-2. Orchestrator builds system prompt from:
-   - Assistant system prompt + user profile + style adaptation (analyzed from recent messages)
-   - Recent conversation history (from DB)
-   - RAG context (vector store)
-3. ReAct loop:
-   - LLM routes with low temperature using tool schema; returns either JSON tool call or direct answer
-   - If tool call:
-     - Registry executes the tool (async) with timeouts and safe eval for calc
-     - Internet calls obey allowlist
-     - Returns observation
-     - Observations appended; loop continues (bounded by `max_reasoning_steps`)
-   - If final answer, stream tokens to UI; store transcript and optionally distill facts into Memory Inbox
+The chat flow is a fixed pipeline in `react_async.ReActAgent.run`. The program, not the model, decides which step runs; the model is asked only to make the web decision and to write the answer.
 
-### 5.1.1 Web Access and Search Decision
+1. User enters a message in the UI.
+2. The system prompt is built from today's date line, the assistant system prompt, the user profile and the style adaptation.
+3. Conversation memory is loaded: the last 40 stored turns (assistant text cleaned of consent and "could not reach the web" notes), the session's rolling summary, and its pinned user facts (see 5.1.3).
+4. If web access is off (`allow_web_search` false), the message is answered locally in one generation (step 7, without RAG).
+5. If web access is on:
+   - A message containing an `http(s)://` URL, or a bare domain such as `espn.com` or `www.x.org/page`, goes straight to a direct fetch of that page (still subject to step 6); no decision call is made. Only well-known TLDs written in lowercase count as bare domains.
+   - Otherwise one grammar-constrained decision call returns `{"search": true|false, "query": "..."}`: whether a live search would help, and the search query the model wrote from the recent turns and the summary (resolving "it" or "the last game", and adding the current year to current questions). The query is capped at 100 characters and the call at 128 tokens. If the output is cut off mid-query, the `search` value (which comes first) is kept; an error or otherwise unparseable output means no search; an empty or over-long query falls back to the raw message. If the model says no but the message asks for the latest, current, newest or stable version or release of something, the program overrides it to yes.
+6. If the web would help:
+   - RAG context (top 3 knowledge-base chunks) and up to 8 personal facts from the memory graph are added.
+   - With "Allow all sites" on, or after the user has consented this session, the lookup runs (5.1.1).
+   - With "Allow all sites" off and no consent yet, the message is answered locally and the one-time consent question is appended. A "yes" on the next turn runs the lookup for the original question.
+   - If the web would not help, the message is answered locally as in step 4.
+7. The answer is streamed from a chat-format message list: one system message (instructions, pinned facts, "Conversation so far:" summary, RAG context, then the fetched web text, or a no-live-results instruction when there is none) followed by the history turns and the user message. On lookup turns the program appends the "Sources:" list of pages actually read. The prompt is fitted to the context window first (5.1.2). The turn is stored with the web text it used, a background memory round may be scheduled (5.1.3), and, on turns that ran a lookup, facts may be distilled into the Memory Inbox when `distill_facts` is on.
 
-Web access is governed by a master switch (`allow_web_search`) that is off at every startup and is session only, so the assistant is isolated-first on each run. While it is off the orchestrator runs no web-need check, resumes no consent, and calls no web tool.
+### 5.1.1 Web Access and Search
 
-While web access is on:
+Web access is governed by a master switch (`allow_web_search`) that is forced off at every startup regardless of `config.yaml` and is session only, so the assistant is isolated-first on each run. While it is off the orchestrator runs no web decision, resumes no consent, and calls no web tool; the web tools also refuse on their own.
 
-1. The model is given today's real date and judges, as a strict 0 or 1, whether the message needs a live lookup (current or changeable facts, or an explicit request to search). Anything that is not a leading 1 is treated as no, so plain chit-chat is answered locally.
-2. If a lookup is warranted and the message contains a URL, that page is fetched directly (bypassing search) and a large slice of its real text is grounded into the answer.
-3. Otherwise the model writes a standalone search query from the recent conversation, resolving references and adding the current year for current questions; the top results are fetched concurrently within the tool timeout; and a numbered, source-attributed digest is assembled.
-4. The fetched content is placed in the system block as material the model just retrieved, so it answers from it and cites sources rather than claiming it cannot reach the internet. A timed-out or blocked lookup falls back to a local answer with an honest note.
+- **Direct fetch (URL or bare domain):** `fetch_url` reads the page and the first 6000 characters of its extracted text are given to the model. A bare domain is fetched as `https://<domain>`.
+- **Search:** `research_web` searches with the selected provider for the model-written query, then reads the top 4 results concurrently and returns a numbered digest (title, URL and the best-matching passages of each page). Tavily already returns each result's page text, so those pages are not fetched again; DuckDuckGo results are fetched. The digest is built within a deadline just inside `tool_timeout_sec`: pages still loading at the deadline are cancelled and listed with their search snippet ("page did not load in time"), so the pages that did load are kept instead of the whole call timing out.
+- **Safety checks (every fetch, every redirect hop, every cache hit, and Tavily page text):** only `http`/`https`; never a local or private address (loopback, private, link-local, reserved, multicast, unspecified, or `localhost`, checked on the resolved IPs); and, with "Allow all sites" off, only hosts that exactly match an allowlist entry or are its subdomains (`evilwikipedia.org` does not pass for `wikipedia.org`; ports are ignored). Redirects are followed by hand, at most 5. DNS lookups for these checks run in a worker thread, not on the event loop.
+- **Page text:** trafilatura extracts the main content (menus, banners and related-link lists dropped), with a BeautifulSoup whole-page fallback. When the server sends no charset, the encoding is detected from the bytes. Requests use a browser User-Agent, except Wikipedia and Wikimedia hosts, which get the identifying `Aegis/<version> (local assistant)` as their policy asks (no URL or contact details).
+- **Cache:** fetched pages are cached in `web_cache_db`. `fetch_url`/`ingest_url` reuse a page for `web_cache_ttl_min` (default 720 minutes); `research_web` uses the shorter `research_cache_ttl_min` (default 60). Blocked and error results are never cached.
+- **Grounding:** the fetched content is placed in the system message as material the model just retrieved, so it answers from it rather than claiming it cannot reach the internet. A failed, empty or blocked lookup falls back to a local answer with an honest note.
+- **Sources:** the model is told not to write URLs or a source list. The program appends a "Sources:" list of the pages whose text was actually read this turn (the fetched page, or the research results that were read, at most 5; results listed only with a snippet or an error are left out), and any URL the model writes in the answer that is not one of those pages is removed while streaming.
+- **No web results:** when a reply has no fresh web text this turn (web off, not needed, before consent, or a failed lookup), the model is told it has no live results ("apart from the earlier web content above" when an earlier page is offered again): for anything that changes over time it should say it cannot check live information right now rather than give a figure or date, and never name a website or source as where its answer came from (other than an earlier page it was given).
+- **Follow-ups:** when a turn fetches nothing new, web text saved with one of the last 3 turns is offered again (up to 2500 characters, the passages that best match the new message), so a follow-up about the same page needs no new lookup.
+- **Consent:** with "Allow all sites" off, the assistant asks once per session before its first search, naming the provider. For DuckDuckGo it says the search words go to DuckDuckGo or, when DuckDuckGo is busy, to other public search engines.
 
-With "Allow all sites" off, only the configured domain allowlist is readable and the assistant asks once per session before its first search. Recent conversation is threaded to the reply model as real chat turns, so a follow-up can refer back to what was already fetched instead of searching again.
+### 5.1.2 Context Budgeting
+
+Every chat prompt is fitted to the model's context window before generation (`AsyncLocalLLM._fit_messages`). The budget is `n_ctx - max_tokens - 64`, counted with the model's real tokenizer. When the prompt is over budget:
+
+1. The system message (which carries the web text and RAG last, so they are trimmed first) is capped at the larger of half the budget or what leaves room for the user message plus 512 tokens of history.
+2. The oldest history turns are dropped, keeping the history starting on a user turn.
+3. The system message is shrunk further if still needed.
+4. As a last resort the user message itself is trimmed.
+
+The number of dropped history messages is passed to conversation memory (5.1.3). If generation still fails with a context-window error, the user sees "[Sorry, that request was too long for the model's context window. Try a shorter message or start a new chat.]" instead of an empty reply.
+
+For chat formats that drop or reject a system message (Mistral 7B v0.3), this is detected once per model by rendering a probe through the same chat formatter, and the system message is then folded into the latest user turn, separated by `---`, so the instructions, RAG and web text still reach the model.
+
+### 5.1.3 Conversation Memory
+
+- **Budgeted history:** up to 40 recent turns are offered; the context fitter keeps the newest that fit.
+- **Rolling summary:** turns the fitter drops are folded into a per-session summary (at most 10 short bullets) that goes back into the system message as "Conversation so far:" and is also given to the web decision call. Bullets containing a URL or number that is not in the source text are discarded.
+- **Pinned facts:** facts the user stated (names, people, numbers, dates, decisions, preferences) are extracted from the dropped turns' user messages as `key: value` lines and shown in the system message under "Facts the user told you earlier (if a newer message says otherwise, the newer message wins):". A fact is kept only if its numbers and at least one of its words appear in the user's own messages; a newer value for the same key replaces the old one; at most 15 facts are kept per session.
+- **Idle-only background step:** this work runs after the reply, in the background. It waits for 3 seconds of quiet, then alternates fact and summary batches until nothing is pending. Before every model call it checks for a new user message and stops if there is one (a call already running finishes); the rest stays pending, tracked by stored row marks, and is picked up at the next quiet moment. The user's next reply never waits for it.
+
+These are separate from the consent-based Memory Inbox (5.4): pinned facts and the summary are conversation context and are not committed to the memory graph.
 
 ### 5.2 Proactive Agents
 
@@ -247,7 +272,7 @@ With "Allow all sites" off, only the configured domain allowlist is readable and
 - **Consent Tokens**: Signed by Ed25519 key; contain scope and expiry; subject must match recipient peer; verified on receipt
 - **Ephemeral Session Keys**: Curve25519; session-scoped; only valid for session lifetime
 - **Tool Policies**:
-  - Domain allowlist for web fetching
+  - Domain allowlist for web fetching (exact host or subdomain), no fetching of local or private addresses, and both checks repeated on every redirect hop and cache hit
   - Timeouts for tools to avoid hangs
   - Safe eval for calc; code_exec disabled by default (requires `allow_code_exec: true` + env `AEGIS_ENABLE_CODE_EXEC=1`)
 - **Privacy**:
@@ -262,11 +287,11 @@ With "Allow all sites" off, only the configured domain allowlist is readable and
 
 - WAL mode enabled; synchronous NORMAL; busy_timeout=5000ms across all stores to reduce "database is locked" issues
 - **DB files:**
-  - `conversations`: stores session chat turns and context
+  - `conversations`: stores session chat turns and the web text each turn used (`conversations` table), the per-session rolling summary (`conversation_summaries`: summary, last summarized row, and `facts_last_row_id`, the last row scanned for facts, added to older databases automatically by `ALTER TABLE` at startup), and the pinned facts (`user_facts`: session, key, value, updated; at most 15 per session)
   - `knowledge_base_db`: vector store (docs table with text and float32 embedding blobs)
   - `memory_graph_db`: relations table with key (src|rel|dst), ts
   - `inbox_db`: pending facts for approval
-  - `web_cache_db`: url -> text with TTL
+  - `web_cache_db`: url -> extracted page text; the TTL is chosen per lookup (`web_cache_ttl_min` for fetch_url/ingest_url, `research_cache_ttl_min` for research_web); blocked or error results are never stored
   - `contacts_db`: verify keys and trust status
 
 ### 7.2 Vector Store
@@ -337,13 +362,13 @@ python -m src.main_headless
 python build_executable.py
 ```
 - `dist/Aegis/` contains the binary and bundled assets
-- `assistant_gui.spec` includes hiddenimports for gradio/fastapi/uvicorn/nacl and collects the llama_cpp native libraries; the models and data folders are NOT bundled (they are created next to the executable at runtime)
+- `assistant_gui.spec` includes hiddenimports for gradio/fastapi/uvicorn/nacl and the web stack (`ddgs`, `primp`, `trafilatura`, plus every `ddgs.engines` submodule, which ddgs discovers at runtime where PyInstaller cannot see them), bundles trafilatura's data files (it reads `settings.cfg` at import), and collects the llama_cpp native libraries; the models and data folders are NOT bundled (they are created next to the executable at runtime)
 
 ### 9.4 Configuration
 
 - `config.yaml` drives:
   - **models**: list with name/path/url/ctx_size/n_gpu_layers
-  - **assistant**: system behavior (max steps, proactive, timeouts, allow_code_exec) and web access (`allow_web_search` master switch, `allow_all_web`, `allow_domains` allowlist, `search_provider` Tavily or DuckDuckGo, `tavily_api_key` blank for keyless)
+  - **assistant**: system behavior (proactive, timeouts, allow_code_exec; `max_reasoning_steps` is still accepted but no longer used) and web access (`allow_web_search` master switch, always forced off at startup whatever the file says; `allow_all_web`; `allow_domains` allowlist; `search_provider` Tavily or DuckDuckGo; `tavily_api_key` blank for keyless; `web_cache_ttl_min` (default 720) and `research_cache_ttl_min` (default 60), page-cache lifetimes in minutes, defined in `config.py` and not listed in the shipped `config.yaml`, so the defaults apply unless you add them under `assistant`)
   - **user_profile**, learning paths
   - **paths** for all SQLite DBs
 - At startup:
@@ -437,6 +462,12 @@ python build_executable.py
 **No peers appear:**
 - Check Nexus `/health`; ensure agent uses correct `AEGIS_NEXUS_URL`; confirm firewall rules
 
+**Web answers say the web could not be reached:**
+- Check that "Enable web access" is on (it is off at every launch). The console `[search]` lines show the provider's result: a keyless Tavily limit message, or DuckDuckGo falling back to `auto`. `[Blocked ...]` means the page is outside the allowlist or on a local/private address
+
+**"[Sorry, that request was too long for the model's context window...]":**
+- The prompt could not be fitted even after trimming (see 5.1.2). Send a shorter message or start a new chat
+
 **Collaboration approval stuck:**
 - Ensure Request ID is pasted exactly; check console logs; verify ConsentBroker resolves
 
@@ -481,13 +512,13 @@ python build_executable.py
 
 - `src/main_gui.py`: Primary entry; loads config, models; starts UI and background tasks; installs shutdown, validates config
 - `src/core/*.py`: Configuration, prompts, schemas, policies, model management, validation, version
-- `src/agent/react_async.py`: ReAct loop implementation with tool calling
+- `src/agent/react_async.py`: Chat orchestrator: web decision, direct fetch and research, grounded answer, conversation memory
 - `src/tools/*.py`: Tool registry; sandboxed code exec; session tools
 - `src/memory/*.py`: All persistence stores and CRDT implementation
 - `src/mesh/*.py`: P2P E2EE client; ephemeral session and protocol wrapper
 - `src/proactive/*.py`: Sentinel and Curator background agents; fetch the active model from the manager at call time
 - `src/ui/*.py`: Gradio UI and panels
-- `src/internet/*.py`: Web search/fetch + cache
+- `src/internet/*.py`: Web search (Tavily, DuckDuckGo via ddgs), safe fetch with trafilatura extraction, page cache
 - `src/secure/*.py`: Keys, consent tokens, contacts
 - `src/services/*.py`: Session execution and CRDT synchronization
 - `src/utils/*.py`: Common helpers, including SQLite configuration and model download
