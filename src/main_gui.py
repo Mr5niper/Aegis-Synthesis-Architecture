@@ -1,8 +1,9 @@
-import os, asyncio, uuid, base64, signal
+import os, asyncio, uuid, base64, signal, contextlib, threading
+from datetime import timedelta
 import sys # Added for dependency check and graceful shutdown
 from pathlib import Path
 
-from .core.config import load_config, ensure_dirs, ModelConfig
+from .core.config import load_config, ensure_dirs, ModelConfig, effective_nexus_url
 from .core.llm_async import AsyncLocalLLM
 from .core.event_bus import EventBus
 from .core.policy import PolicyManager
@@ -11,37 +12,38 @@ from .core.user_profile import UserProfile
 from .core.validate import validate_config # Added for config check
 from .__version__ import get_version_info # Added for versioning
 
-from .secure.crypto import load_or_create_keys, verify_key_b64, verify_key_fingerprint
+from .secure.crypto import load_or_create_identity, verify_key_b64, verify_key_fingerprint
 from .secure.contacts import ContactManager
 from .mesh.p2p import P2P
 from .mesh.session import SessionManager
 from .mesh.protocol_kairos import Kairos
+from .mesh.runtime import MeshRuntime
 
 from .memory.vector_store import LiteVectorStore
 from .memory.conversation_store import ConversationMemory
 from .memory.graph_crdt import LWWGraph
 from .memory.inbox import MemoryInbox
-from .memory.context_manager import ContextWindow # For Agent
 
-from .learning.lora_trainer import LoRATrainer
+from .learning.feedback_store import FeedbackStore
 from .learning.style_adapter import StyleAdapter
 
 from .tools.registry_async import AsyncToolRegistry
 from .agent.react_async import ReActAgent
 from .services.session_exec import SessionExec
-from .services.sync import SyncService
+from .services.peer_ask import PeerAskService, PeerLog
 
 from .proactive.sentinel import Sentinel
 from .proactive.curator import Curator
+from .proactive.controller import ProactiveController
 
 from .ui.gui import launch_gui
 from .ui.consent import ConsentBroker
+from .ui import desktop
 
 from .utils.download import download_file
 from .utils.hardware import detect_hardware, plan_model_params, describe as describe_hw
 
 MODEL_THREADS = max(2, os.cpu_count() or 2)
-NEXUS_URL = os.getenv("AEGIS_NEXUS_URL", "ws://127.0.0.1:7861")
 
 stop_events: list[asyncio.Event] = []
 
@@ -64,6 +66,8 @@ def check_optional_dependencies():
         print("Install optional dependencies: pip install pyperclip pygetwindow\n")
 
 def install_shutdown(p2p, sentinel, curator):
+    if threading.current_thread() is not threading.main_thread():
+        return  # desktop window: closing the window shuts Aegis down (ui/desktop.py)
     loop = asyncio.get_event_loop()
     stop = asyncio.Event()
     stop_events.append(stop)
@@ -159,7 +163,7 @@ def _cleanup_orphaned_meipass():
             # In use by a live instance, or a permission issue - leave it.
             pass
 
-def main():
+def _run(block: bool = True):
     # When running as a PyInstaller-built exe, the process working directory is
     # wherever the user launched from (e.g. C:\Windows\System32 for a shortcut),
     # NOT where Aegis.exe lives. Every path in this app (models/, data/*, keys,
@@ -276,7 +280,7 @@ def main():
     # Core Systems
     user_profile = UserProfile(cfg.user_profile.path)
     style_adapter = StyleAdapter(storage_path="data/user_data/style_patterns.json") # Added persistence path
-    lora_trainer = LoRATrainer(cfg.learning.training_output_dir)
+    style_adapter.enabled = cfg.assistant.style_learning
 
     kb = LiteVectorStore(cfg.paths.knowledge_base_db, cfg.embeddings.model_name)
     try:
@@ -286,13 +290,23 @@ def main():
         pass
 
     mem = ConversationMemory(cfg.paths.conversation_db)
+    # Ratings and corrections, used when answering similar questions. Reuses
+    # the knowledge base's embedding model (no second load); imports the old
+    # corrections.jsonl once.
+    feedback_store = FeedbackStore(
+        os.path.join(os.path.dirname(cfg.paths.conversation_db) or "data", "feedback.db"), kb.model,
+        legacy_jsonl=os.path.join(cfg.learning.training_output_dir, "corrections.jsonl"),
+        export_dir=cfg.learning.training_output_dir)
     graph = LWWGraph(cfg.paths.memory_graph_db)
     inbox = MemoryInbox(cfg.paths.inbox_db)
-    # context_window = ContextWindow(...)  # available if needed; get_active() is now async
 
-    peer_id = f"agent-{uuid.uuid4().hex[:6]}"
-    ed_sk, ed_vk = load_or_create_keys(peer_id, cfg.paths.keys_dir)
-    p2p = P2P(peer_id, NEXUS_URL, ed_sk)
+    # Same peer id and keys on every launch (data/keys/peer_id.txt), so
+    # contacts stay valid across restarts.
+    peer_id, ed_sk, ed_vk = load_or_create_identity(cfg.paths.keys_dir)
+    contacts = ContactManager(cfg.paths.contacts_db)
+    # Trusted contacts' encryption keys come from their stored verify keys,
+    # not from (unauthenticated) relay announcements.
+    p2p = P2P(peer_id, effective_nexus_url(cfg), ed_sk, trusted_vk_b64=contacts.get_verify_key)
 
     # Initialize background agents with the MODEL MANAGER (not a fixed llm).
     # With lazy one-at-a-time loading there is no single persistent instance to
@@ -304,7 +318,6 @@ def main():
     
     install_shutdown(p2p, sentinel, curator) # Updated shutdown call
 
-    contacts = ContactManager(cfg.paths.contacts_db)
     def get_trusted_vk(pid: str):
         from nacl.signing import VerifyKey
         vk_b64 = contacts.get_verify_key(pid)
@@ -312,7 +325,10 @@ def main():
 
     session_manager = SessionManager(p2p, ed_sk, get_trusted_vk)
     kairos_protocol = Kairos(session_manager, contacts)
-    sync_service = SyncService(graph, p2p)
+    # Fact sync over the mesh is disabled: it sent approved personal facts to
+    # every peer on the relay and applied facts from anyone. No SyncService is
+    # created, so nothing is sent and inbound crdt_ops have no handler.
+    sync_service = None
 
     tools = AsyncToolRegistry(kb, cfg, peer_client=p2p)
     
@@ -325,21 +341,39 @@ def main():
             llm_current, tools, mem, kb, graph, cfg.assistant.system_prompt, 
             cfg.assistant.max_reasoning_steps, inbox=inbox,
             user_profile=user_profile, style_adapter=style_adapter,
-            distill_facts=cfg.assistant.distill_facts
+            distill_facts=cfg.assistant.distill_facts, feedback_store=feedback_store
         )
 
     consent_broker = ConsentBroker()
 
+    CONSENT_TIMEOUT_SEC = 120
+
     async def consent_cb(sender_id: str, session_id: str, consent_obj: dict) -> bool:
+        # Shown in Contacts & Collaboration > Incoming collaboration requests,
+        # where the user approves or declines; no answer in time = declined.
         req_id = f"{session_id}-{uuid.uuid4().hex[:6]}"
-        await bus.publish("suggestions", {"type": "consent_request", "text": f"Collab request from {sender_id} (session {session_id})"})
-        fut = consent_broker.create(req_id)
-        await bus.publish("suggestions", {"type": "consent_request", "text": f"[APPROVE?] {sender_id} scope={consent_obj.get('scope')} req_id={req_id}"})
+        contact = contacts.get_contact(sender_id)
+        fpr = ""
+        if contact and contact[2]:
+            try:
+                from nacl.signing import VerifyKey
+                fpr = verify_key_fingerprint(VerifyKey(base64.b64decode(contact[2])))
+            except Exception:  # noqa: BLE001
+                fpr = "(invalid key)"
+        fut = consent_broker.create(req_id, {
+            "peer": sender_id, "alias": contact[0] if contact else "", "fingerprint": fpr,
+            "scope": consent_obj.get("scope"), "session_id": session_id,
+            "exp": consent_obj.get("exp"),  # when the session's consent token expires
+        }, timeout_sec=CONSENT_TIMEOUT_SEC)
+        await bus.publish("suggestions", {"type": "consent_request", "text": (
+            f"Collaboration request from {contact[0] if contact else sender_id}: open "
+            f"Contacts & Collaboration to approve or decline (expires in {CONSENT_TIMEOUT_SEC}s)")})
         try:
-            decision = await asyncio.wait_for(fut, timeout=120)
-            return decision
+            return bool(await asyncio.wait_for(fut, timeout=CONSENT_TIMEOUT_SEC))
         except asyncio.TimeoutError:
             return False
+        finally:
+            consent_broker.discard(req_id)
 
     session_manager.on_consent_request = consent_cb
 
@@ -347,16 +381,46 @@ def main():
     session_exec.register_kb(kb)
     session_exec.register_config(cfg)
 
-    async def start_background_tasks():
-        # await p2p.connect()  # Disabled for single-user mode
-        # asyncio.create_task(session_manager.start_maintenance())
-        pass
-        if proactive_enabled:
-            asyncio.create_task(sentinel.run())
-            asyncio.create_task(curator.run())
+    # Peer "ask": a trusted collaborator's assistant can ask this one a question
+    # (answered in a separate memory, under the consent scope), and the Contacts
+    # panel shows the session log of asks, answers and tool results.
+    peer_log = PeerLog()
+    peer_log.peer_of = lambda sid: getattr(session_manager.sessions.get(sid), "peer_id", "")
+    peer_ask = PeerAskService(session_manager, peer_id, model_manager.get_active, tools, cfg,
+                              kb=kb, log=peer_log,
+                              consent_for=getattr(session_exec, "consent_for", None))
+    session_exec.log, session_exec.ask_service = peer_log, peer_ask
 
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(start_background_tasks())
+    # Peer collaboration starts with the GUI server (on its event loop, the one
+    # chat turns use) when collab.collab_enabled is on; see mesh/runtime.py.
+    mesh = MeshRuntime(cfg, p2p, session_manager)
+
+    # The proactive agents run on the GUI server's event loop, started and
+    # stopped with it (like the mesh). Tasks created on this module's loop
+    # froze as soon as run_until_complete returned, so they never suggested
+    # anything after their first step.
+    # Assistant settings can turn them on and off live (always on the server
+    # loop); the controller keeps at most one task per agent.
+    proactive = ProactiveController({"sentinel": sentinel, "curator": curator}, policy,
+                                    env_off=(PROACTIVE_ENV == "0"))
+
+    def sync_assistant_runtime():
+        """Copy saved Assistant settings into objects built from them at
+        startup (the policy and the web page cache)."""
+        a = cfg.assistant
+        policy.quiet_hours = tuple(a.quiet_hours)
+        policy.suggestions_per_min = int(a.suggestions_per_min)
+        tools.cache.ttl = timedelta(minutes=int(a.web_cache_ttl_min))
+
+    @contextlib.asynccontextmanager
+    async def app_lifespan(app=None):
+        if proactive_enabled:
+            await proactive.set(True)
+        try:
+            async with mesh.lifespan(app):
+                yield
+        finally:
+            await proactive.aclose()
 
     async def subscribe_suggestions():
         q = asyncio.Queue()
@@ -378,7 +442,8 @@ def main():
             return f"Unknown model: {name}"
         return f"Switched to: {name} (loads on next use)"
 
-    launch_gui(
+    return launch_gui(
+        block=block,
         agent_factory=agent_factory,
         subscribe_suggestions=subscribe_suggestions,
         contacts=contacts,
@@ -388,13 +453,53 @@ def main():
         sync_service=sync_service,
         broker=consent_broker,
         identity=identity,
-        trainer=lora_trainer,
+        feedback_store=feedback_store,
         style_adapter=style_adapter,
         model_names=model_names,
         on_switch_model=switch_model_cb,
         cfg=cfg,
         policy=policy,
+        ask_service=peer_ask,
+        peer_log=peer_log,
+        lifespan=app_lifespan,
+        mesh=mesh,
+        get_active_model=model_manager.active_name,
+        proactive_enabled=proactive_enabled,
+        assistant_hooks={"sync": sync_assistant_runtime, "proactive": proactive.set,
+                         "running": proactive.running},
     )
+
+def main():
+    """The Windows exe started without a console opens in its own window when
+    the WebView2 Runtime is installed (ui/desktop.py). Otherwise, and when run
+    from source, Aegis starts as before: console window plus the browser."""
+    if desktop.use_window():
+        port = int(os.getenv("AEGIS_GUI_PORT", "7860"))
+        if not desktop.hold_instance(port):
+            desktop.message_box(f"Aegis is already running at http://127.0.0.1:{port}\n\n"
+                                "To run a second copy, start it from its own folder with "
+                                "AEGIS_GUI_PORT set to another port.")
+            return
+        app = {}
+
+        def start():
+            app["demo"] = _run(block=False)
+            return f"http://127.0.0.1:{port}/"
+
+        def close():
+            if app.get("demo") is not None:
+                app["demo"].close()   # runs the server's shutdown (mesh, proactive agents)
+
+        result = desktop.run_window(start, close)
+        if result != "fallback":
+            desktop.exit_now(1 if result == "failed" else 0)
+        print("[window] WebView2 did not start; opening in the browser instead.")
+    desktop.attach_console()
+    port = int(os.getenv("AEGIS_GUI_PORT", "7860"))
+    if not desktop.hold_instance(port):   # True if window mode already took it
+        desktop.already_running_console(port)
+        return
+    _run()
 
 if __name__ == "__main__":
     main()

@@ -186,3 +186,14 @@ first turn.
   which gathers everything in the installed llama_cpp/lib folder, including the
   Vulkan ggml backend DLL. If a GPU is present at runtime but offload does not
   happen, confirm the Vulkan DLL is inside the exe's bundled llama_cpp/lib.
+- The spec also bundles the web stack: trafilatura's data files (it reads
+  settings.cfg at import, so without them page extraction fails in the exe),
+  and `ddgs`, `primp`, `trafilatura` plus every `ddgs.engines` submodule as
+  hidden imports (ddgs finds its engines at runtime, which PyInstaller cannot
+  see). If web pages come back as whole-page text or DuckDuckGo finds nothing
+  only in the exe, check those entries in assistant_gui.spec.
+- For collaboration the spec lists every `uvicorn` and `websockets` submodule as
+  hidden imports: the in-process relay (`collab.host_relay`) runs uvicorn,
+  which loads its protocol classes by name, and the relay client uses the
+  websockets asyncio client. If collaboration works from source but `[mesh]`
+  lines in the exe report import errors, check those entries.

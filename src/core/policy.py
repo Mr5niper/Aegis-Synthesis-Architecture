@@ -19,8 +19,3 @@ class PolicyManager:
         self._history = [t for t in self._history if now - t < 60]
         if len(self._history) >= self.suggestions_per_min: return False
         self._history.append(now); return True
-
-    def domain_allowed(self, hostname: str) -> bool:
-        if self.allow_all_web:
-            return True
-        return not self.allow_domains or any(hostname.endswith(d) or hostname == d for d in self.allow_domains)

@@ -1,5 +1,6 @@
-import gradio as gr, uuid, asyncio
+import gradio as gr, uuid, asyncio, contextlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -8,9 +9,10 @@ from ..memory.graph_crdt import LWWGraph
 from ..services.sync import SyncService
 from .contacts_panel import mount_contacts
 from .identity_panel import mount_identity
+from .feedback_panel import mount_feedback_panel
+from .assistant_panel import mount_assistant_panel
 from gradio import update
 from .consent import ConsentBroker
-from ..learning.lora_trainer import LoRATrainer
 from ..learning.style_adapter import StyleAdapter
 from ..__version__ import get_version_info # Added for versioning
 from ..core.config import update_web_access, update_search_provider, update_web_enabled, AppConfig
@@ -33,54 +35,9 @@ async def approve_facts_handler(selected_ids, inbox, graph, sync_service):
                 "ts": datetime.utcnow().isoformat(),
                 "src": src, "rel": rel, "dst": dst, "confidence": conf,
             }) + "\n")
-    if rels_to_sync:
+    if rels_to_sync and sync_service is not None:  # fact sync is disabled (None)
         await sync_service.broadcast_relations(rels_to_sync)
     return None
-def approve_req(req_id: str, broker: ConsentBroker):
-    if broker and req_id.strip():
-        broker.resolve(req_id.strip(), True)
-    return ""
-def deny_req(req_id: str, broker: ConsentBroker):
-    if broker and req_id.strip():
-        broker.resolve(req_id.strip(), False)
-    return ""
-def mount_training_viewer(root_blocks: gr.Blocks, trainer: LoRATrainer):
-    """Optional training data viewer"""
-    # Don't nest contexts
-    with gr.Accordion("Training Data", open=False):
-        gr.Markdown("### LoRA Fine-tuning Progress")
-        
-        def get_training_status():
-            if not trainer.corrections_file.exists():
-                return "No corrections logged yet.", ""
-            
-            try:
-                with open(trainer.corrections_file) as f:
-                    corrections = [json.loads(line) for line in f]
-                
-                count = len(corrections)
-                needed = trainer.min_corrections_for_training
-                progress = f"{count}/{needed} corrections logged"
-                
-                if count >= needed:
-                    ready = trainer.prepare_training_dataset(needed)
-                    if ready:
-                        return f"✅ {progress} - Dataset ready!", trainer.get_training_script()
-                
-                return f"📊 {progress}", ""
-            except Exception as e:
-                return f"Error: {e}", ""
-        
-        status_text = gr.Textbox(label="Status", interactive=False)
-        script_text = gr.Code(label="Training Script (copy when ready)", language="python", interactive=False)
-        refresh_btn = gr.Button("Refresh Status")
-        
-        def update_status():
-            status, script = get_training_status()
-            return status, script
-        
-        refresh_btn.click(update_status, outputs=[status_text, script_text])
-        root_blocks.load(update_status, outputs=[status_text, script_text])      
 def mount_web_access(root_blocks: gr.Blocks, cfg: "AppConfig", policy):
     """Panel to view/edit web access.
 
@@ -160,7 +117,9 @@ def mount_web_access(root_blocks: gr.Blocks, cfg: "AppConfig", policy):
         def _on_toggle(is_all, text, enabled):
             _persist(is_all, text)
             return gr.update(interactive=bool(enabled) and not bool(is_all))
-        allow_all_cb.change(
+        # .input, not .change: fires only when the user clicks, never for the
+        # page-load refresh below, so loading the page never saves anything.
+        allow_all_cb.input(
             _on_toggle, inputs=[allow_all_cb, domains_box, enable_web_cb],
             outputs=[domains_box], queue=False,
         )
@@ -214,7 +173,7 @@ def mount_web_access(root_blocks: gr.Blocks, cfg: "AppConfig", policy):
             _save_provider(prov_label, key)
             return gr.update(visible=(prov_label == "Tavily"),
                              interactive=bool(enabled))
-        provider_radio.change(
+        provider_radio.input(
             _on_provider, inputs=[provider_radio, tavily_key_box, enable_web_cb],
             outputs=[tavily_key_box], queue=False)
 
@@ -245,14 +204,37 @@ def mount_web_access(root_blocks: gr.Blocks, cfg: "AppConfig", policy):
                 gr.update(interactive=en),                                  # provider_radio
                 gr.update(interactive=en, visible=(prov_label == "Tavily")),  # tavily_key_box
             )
-        enable_web_cb.change(
+        enable_web_cb.input(
             _on_enable,
             inputs=[enable_web_cb, allow_all_cb, provider_radio],
             outputs=[allow_all_cb, domains_box, provider_radio, tavily_key_box],
             queue=False,
         )
 
-def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contacts, kairos, inbox: MemoryInbox, graph: LWWGraph, sync_service: SyncService, broker: ConsentBroker = None, identity=None, trainer: LoRATrainer = None, style_adapter: StyleAdapter = None, model_names: list[str] = None, on_switch_model=None, cfg=None, policy=None):
+        # On every page load (including a browser refresh) show the LIVE
+        # settings, not those at startup: e.g. web access turned on, then the
+        # page reloaded, must still show it on. Values and greyout only; the
+        # save handlers above are .input/.blur/.submit, so this saves nothing.
+        def _live_state():
+            a = cfg.assistant
+            en = bool(a.allow_web_search)
+            is_all = bool(a.allow_all_web)
+            prov = _prov_label.get((a.search_provider or "tavily").lower(), "Tavily")
+            return (
+                gr.update(value=en),                                          # enable_web_cb
+                gr.update(value=is_all, interactive=en),                      # allow_all_cb
+                gr.update(value="\n".join(a.allow_domains or []),
+                          interactive=en and not is_all),                     # domains_box
+                gr.update(value=prov, interactive=en),                        # provider_radio
+                gr.update(value=a.tavily_api_key or "", interactive=en,
+                          visible=(prov == "Tavily")),                        # tavily_key_box
+            )
+        root_blocks.load(
+            _live_state, None,
+            [enable_web_cb, allow_all_cb, domains_box, provider_radio, tavily_key_box],
+            queue=False)
+
+def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contacts, kairos, inbox: MemoryInbox, graph: LWWGraph, sync_service: SyncService, broker: ConsentBroker = None, identity=None, style_adapter: StyleAdapter = None, model_names: list[str] = None, on_switch_model=None, cfg=None, policy=None, ask_service=None, peer_log=None, lifespan=None, mesh=None, feedback_store=None, get_active_model=None, proactive_enabled=False, assistant_hooks=None, block=True):
     
     # Theme + palette. We build on gr.themes.Base (which, unlike Soft, carries
     # no purple defaults) with a blue primary hue, then pin exact colors for
@@ -367,14 +349,17 @@ def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contact
                         label="Rate this response",
                         value=None,
                         interactive=True,
-                        info="Help me learn from your feedback!"
+                        info="Saved and used when you ask a similar question"
                     )
                 with gr.Row():
                     correction_box = gr.Textbox(
                         label="Your Correction (if needed)",
                         placeholder="Enter the correct response here...",
                         visible=False,
-                        lines=3,
+                        # lines=1 so Enter submits (in a multi-line box Enter
+                        # only adds a newline); max_lines lets long text grow.
+                        lines=1,
+                        max_lines=6,
                         interactive=True
                     )
                 rating_output = gr.Textbox(
@@ -397,27 +382,52 @@ def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contact
                         # is active. _switch performs the swap and returns the
                         # name straight back into the dropdown so the selection
                         # reflects the model in use.
-                        model_dd = gr.Dropdown(choices=model_names, value=model_names[0], label="Active model")
+                        # The model actually loaded: from the manager when
+                        # given, else the last successful switch.
+                        _picked = {"name": model_names[0]}
+                        def _active_model():
+                            name = get_active_model() if get_active_model else _picked["name"]
+                            return name if name in model_names else model_names[0]
+                        model_dd = gr.Dropdown(choices=model_names, value=_active_model, label="Active model")
                         async def _switch(name):
-                            await on_switch_model(name)
-                            return gr.update(value=name)
-                        model_dd.change(_switch, inputs=[model_dd], outputs=[model_dd])
+                            result = await on_switch_model(name)
+                            if not str(result or "").startswith("Unknown model"):
+                                _picked["name"] = name
+                            return gr.update(value=_active_model())
+                        # .input: only a user's pick switches models. The page-load
+                        # refresh below sets the value without switching.
+                        model_dd.input(_switch, inputs=[model_dd], outputs=[model_dd])
+                        demo.load(lambda: gr.update(value=_active_model()), None, [model_dd], queue=False)
                 if cfg is not None:
                     mount_web_access(demo, cfg, policy)
+                    with gr.Accordion("Assistant settings", open=False):
+                        # The proactive switch starts the shared feed subscription
+                        # before the agents (_start_feed is defined further down;
+                        # it is looked up when the switch is used).
+                        _hooks = dict(assistant_hooks or {})
+                        if "proactive" in _hooks:
+                            _set_proactive = _hooks["proactive"]
+                            async def _proactive_switch(on):
+                                if on and subscribe_suggestions is not None:
+                                    await _start_feed()
+                                    for _ in range(3):
+                                        await asyncio.sleep(0)
+                                return await _set_proactive(on)
+                            _hooks["proactive"] = _proactive_switch
+                        mount_assistant_panel(cfg, _hooks)
                 gr.Markdown("### Memory Inbox")
                 pending_facts = gr.CheckboxGroup(label="Approve Pending Facts", choices=[])
-                approve_btn = gr.Button("Approve Selected")
-                with gr.Accordion("Collaboration Requests", open=False):
-                    req_id_box = gr.Textbox(label="Request ID (from Suggestion Feed)", interactive=True)
-                    collab_approve_btn = gr.Button("Approve Collaboration")
-                    collab_deny_btn = gr.Button("Deny Collaboration")
-                mount_contacts(demo, contacts, kairos)
+                with gr.Row():
+                    approve_btn = gr.Button("Approve Selected")
+                    inbox_refresh_btn = gr.Button("Refresh")
+                mount_contacts(demo, contacts, kairos, broker=broker,
+                               ask_service=ask_service, peer_log=peer_log, mesh=mesh)
                 if identity:
                     pid, vk_b64, fpr = identity
                     mount_identity(demo, pid, vk_b64, fpr)
                 
-                if trainer:
-                    mount_training_viewer(demo, trainer)
+                with gr.Accordion("Feedback & Learning", open=False):
+                    mount_feedback_panel(feedback_store, style_adapter, cfg)
 
         sid = gr.State(lambda: str(uuid.uuid4()))
         cancel = gr.State(lambda: asyncio.Event())
@@ -460,9 +470,20 @@ def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contact
         # and the correction box visibility. It does NOT write back to rating_btn
         # (doing so retriggers .change with rating=None, which blanked the status
         # message and made it look like nothing happened).
-        def handle_rating(rating, history, correction_text):
+        def handle_rating(rating, history, correction_text, session_id=""):
             if not rating:  # nothing selected (e.g. radio was cleared)
                 return "", gr.update(visible=False)
+            if feedback_store is None:
+                return "⚠️ Feedback is not available.", gr.update(visible=False)
+            use = bool(getattr(getattr(cfg, "assistant", None), "use_feedback", True))
+            off = "" if use else " (Using feedback is turned off in Feedback & Learning.)"
+
+            def save(kind, correction=""):
+                try:
+                    feedback_store.add(kind, last_user, last_assistant, correction, session_id or "")
+                    return None
+                except Exception as e:  # ValueError for empty input, sqlite errors
+                    return f"⚠️ Could not save: {e}"
 
             if not history:
                 return "⚠️ No conversation yet to rate.", gr.update(visible=False)
@@ -474,26 +495,30 @@ def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contact
                 (m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"), ""
             )
 
+            if not last_user.strip():
+                return "⚠️ No question to rate yet.", gr.update(visible=False)
+
             if rating == "✏️ Needs Correction":
                 if correction_text and correction_text.strip():
-                    if trainer:
-                        trainer.log_correction(
-                            last_user,
-                            last_assistant,
-                            correction_text.strip(),
-                            "user_correction",
-                        )
-                        return "✅ Correction logged! I'll learn from this.", gr.update(visible=False)
-                    return "⚠️ Correction training is not enabled.", gr.update(visible=False)
+                    err = save("correction", correction_text.strip())
+                    if err:
+                        return err, gr.update(visible=True)
+                    return ("✅ Saved. I'll use this correction when a similar question comes up." + off,
+                            gr.update(visible=False))
                 else:
                     # Reveal the correction box and wait for the user to type + submit.
                     return "✏️ Enter your correction below, then press Enter.", gr.update(visible=True)
 
             elif rating == "👍 Good":
-                return "✅ Thanks! Glad I could help.", gr.update(visible=False)
+                err = save("good")
+                return (err or "✅ Saved. I'll use this answer as a style example for similar questions." + off,
+                        gr.update(visible=False))
 
             elif rating == "👎 Bad":
-                return "📝 Noted. I'll try to improve!", gr.update(visible=False)
+                err = save("bad")
+                return (err or "✅ Saved. For similar questions I'll be told you rated this answer bad, "
+                        "so I avoid repeating it. Use ✏️ Needs Correction to give the right answer." + off,
+                        gr.update(visible=False))
 
             return "", gr.update(visible=False)
             
@@ -580,22 +605,54 @@ def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contact
         # rating_btn (that retriggered change and wiped the status message).
         rating_btn.change(
             handle_rating,
-            inputs=[rating_btn, chatbot, correction_box],
+            inputs=[rating_btn, chatbot, correction_box, sid],
             outputs=[rating_output, correction_box],
             queue=False
         )
         correction_box.submit(
             handle_rating,
-            inputs=[rating_btn, chatbot, correction_box],
+            inputs=[rating_btn, chatbot, correction_box, sid],
             outputs=[rating_output, correction_box],
             queue=False
         )
+        # Proactive Feed: one shared subscription keeps the last 15 suggestions;
+        # a timer shows them in every open page. The subscription starts with
+        # the server (app lifespan below) or when Assistant settings turns the
+        # agents on, BEFORE they publish anything: the bus keeps nothing, so a
+        # later subscriber would miss e.g. "Sentinel online.". While the agents
+        # are off the timer is inactive and nothing is subscribed.
+        feed = {"text": "", "task": None}
         async def suggestions_stream():
             buf = []
             async for item in subscribe_suggestions():
                 buf.append(f"• {item}")
                 buf = buf[-15:]
                 yield "\n".join(buf)
+        async def _consume_feed():
+            try:
+                async for text in suggestions_stream():
+                    feed["text"] = text
+            except Exception as e:  # noqa: BLE001
+                print(f"[proactive] feed stopped: {type(e).__name__}: {e}")
+        async def _start_feed():
+            if feed["task"] is None or feed["task"].done():
+                feed["task"] = asyncio.create_task(_consume_feed())
+            return feed["text"]
+        def _agents_running():
+            if assistant_hooks and "running" in assistant_hooks:
+                return bool(assistant_hooks["running"]())
+            return bool(proactive_enabled)
+        if subscribe_suggestions is not None:
+            feed_timer = gr.Timer(2.0, active=bool(proactive_enabled))
+            feed_timer.tick(lambda: feed["text"], None, [suggestions], queue=False,
+                            show_progress="hidden")
+            async def _feed_on_load():
+                # A page loaded after the agents were turned on shows the feed.
+                running = _agents_running()
+                if running:
+                    await _start_feed()
+                return feed["text"], gr.Timer(active=running)
+            demo.load(_feed_on_load, None, [suggestions, feed_timer], queue=False)
         use_sug_btn.click(lambda t: (t.strip().splitlines()[-1].lstrip("• ").strip() if t.strip() else ""),
                           inputs=suggestions, outputs=msg, queue=False)
         def do_refresh():
@@ -609,19 +666,39 @@ def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contact
             outputs=[],
             queue=True
         ).then(do_refresh, outputs=[pending_facts])
-        # Using closure for consent handlers
-        def approve_req_handler(req_id):
-            return approve_req(req_id, broker)
+        # Pending facts are listed when the page loads and on Refresh (they
+        # were shown only after pressing Approve Selected).
+        inbox_refresh_btn.click(do_refresh, None, [pending_facts], queue=False)
+        demo.load(do_refresh, None, [pending_facts], queue=False)
         
-        def deny_req_handler(req_id):
-            return deny_req(req_id, broker)
-        collab_approve_btn.click(approve_req_handler, inputs=[req_id_box], outputs=[req_id_box], queue=False)
-        collab_deny_btn.click(deny_req_handler, inputs=[req_id_box], outputs=[req_id_box], queue=False)
-        
+    app_lifespan = lifespan
+    if proactive_enabled and subscribe_suggestions is not None:
+        @contextlib.asynccontextmanager
+        async def app_lifespan(app=None):
+            await _start_feed()
+            # Let the feed task run up to its subscription before the inner
+            # lifespan starts the agents (they publish at once).
+            for _ in range(3):
+                await asyncio.sleep(0)
+            try:
+                if lifespan:
+                    async with lifespan(app):
+                        yield
+                else:
+                    yield
+            finally:
+                if feed["task"] is not None:
+                    feed["task"].cancel()
+
+    # block=False (desktop window): return once the server runs, no browser.
     demo.queue().launch(
         server_name="127.0.0.1",
-        server_port=7860,
+        server_port=int(os.getenv("AEGIS_GUI_PORT", "7860")),   # a second instance needs its own port
         show_api=False,        # avoid gradio_client get_api_info() schema bug ('bool' is not iterable)
         show_error=True,
-        inbrowser=True,
+        inbrowser=block and os.getenv("AEGIS_NO_BROWSER", "") != "1",
+        prevent_thread_lock=not block,
+        # The mesh (P2P/sessions) runs on Gradio's own event loop, started here.
+        app_kwargs={"lifespan": app_lifespan} if app_lifespan else None,
     )
+    return demo
