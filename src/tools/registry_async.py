@@ -24,6 +24,15 @@ def _safe_eval(expr: str) -> float | int:
         raise ValueError("disallowed expression")
     return _eval(ast.parse(expr, mode="eval").body)
 
+def _clamp_k(value, default: int) -> int:
+    """k for a tool call, as an int from 1 to 20 (a negative k would slice
+    nearly the whole knowledge base; junk falls back to the default)."""
+    try:
+        k = int(value)
+    except (TypeError, ValueError, OverflowError):
+        k = default
+    return max(1, min(k, 20))
+
 class AsyncToolRegistry:
     def __init__(self, kb: LiteVectorStore, cfg: AppConfig, peer_client: Optional[object] = None):
         self.kb, self.cfg, self.peer_client = kb, cfg, peer_client
@@ -136,7 +145,7 @@ class AsyncToolRegistry:
     async def _search_web(self, a):
         if not self._web_enabled():
             return "Access disabled by configuration."
-        q, k = str(a.get("query","")), int(a.get("k",5))
+        q, k = str(a.get("query","")), _clamp_k(a.get("k",5), 5)
         res = await asyncio.get_event_loop().run_in_executor(
             None, self.searcher.search, q, k,
             self.cfg.assistant.search_provider, self.cfg.assistant.tavily_api_key)
@@ -158,7 +167,7 @@ class AsyncToolRegistry:
         if not self._web_enabled():
             return "Access disabled by configuration."
         q = str(a.get("query", ""))
-        k = int(a.get("k", 4))
+        k = _clamp_k(a.get("k", 4), 4)
         if not q:
             return "Error: 'query' argument required."
         # Whole-call deadline: finish a little inside tool_timeout_sec (the
@@ -279,7 +288,7 @@ class AsyncToolRegistry:
         return f"Added {n} chunks."
 
     async def _kb_query(self, a):
-        q, k = str(a.get("query","")), int(a.get("k",3))
+        q, k = str(a.get("query","")), _clamp_k(a.get("k",3), 3)
         return await asyncio.get_event_loop().run_in_executor(None, self.kb.retrieve_context, q, k)
 
     async def _ingest_url(self, a):

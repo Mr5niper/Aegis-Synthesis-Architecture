@@ -1,5 +1,6 @@
 def build_answer_messages(system: str, history: list, rag: str, observations: str, user: str,
-                          prior_context: str = "", summary: str = "", facts: str = "") -> list:
+                          prior_context: str = "", summary: str = "", facts: str = "",
+                          feedback: str = "") -> list:
     """Build a messages list for the model's native chat template
     (create_chat_completion). This replaces the flat User:/Assistant: string
     format the models were never trained on. history is a list of prior turns
@@ -10,7 +11,9 @@ def build_answer_messages(system: str, history: list, rag: str, observations: st
     observations, so a follow-up about the same page can be answered from it.
     summary is the rolling summary of older turns that no longer fit; facts
     are '- key: value' lines the user stated earlier (pinned, never trimmed
-    before the web text).
+    before the web text). feedback is the user's past corrections/ratings on
+    similar questions (FeedbackStore.prompt_block); it goes last, so the
+    context fitter trims it first.
     """
     style = (
         "You are answering a person in a chat. Reply with a single, direct answer "
@@ -63,6 +66,8 @@ def build_answer_messages(system: str, history: list, rag: str, observations: st
                         "cite a website, source or URL"
                         + (" you did not read above" if prior_context else "")
                         + " as where your answer came from.")
+    if feedback:
+        sys_content += "\n\n" + feedback
     messages = [{"role": "system", "content": sys_content}]
     # Prior conversation turns, if any, so the template frames real multi-turn.
     for turn in (history or []):

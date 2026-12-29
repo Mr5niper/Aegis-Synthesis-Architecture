@@ -14,7 +14,7 @@ models:
     n_gpu_layers: 0
 
 assistant:
-  system_prompt: "You are Aegis, a powerful and helpful personal AI assistant. Use ReAct: Think, decide on a tool if needed via JSON, act, observe, iterate, and finally answer concisely with sources when applicable."
+  system_prompt: "You are Aegis, a private assistant running on this computer. If you do not know something, say so plainly instead of guessing, and never invent facts, numbers, names or sources. Keep answers concise."
   max_reasoning_steps: 5
   allow_web_search: true
   tool_timeout_sec: 20
@@ -35,14 +35,18 @@ assistant:
   # re-enable background fact learning (facts still require Inbox approval).
   distill_facts: false
   allow_code_exec: false
+  # Use your ratings and corrections when answering similar questions.
+  use_feedback: true
+  feedback_min_similarity: 0.75
+  style_learning: true
 
 user_profile:
   enabled: true
   path: "data/user_data/profile.json"
 
 learning:
-  lora_training: true
-  min_corrections_for_training: 50
+  # Where the old corrections.jsonl is imported from (once) and where
+  # "Export corrections" writes corrections_export.jsonl.
   training_output_dir: "data/training"
 
 embeddings:
@@ -56,3 +60,18 @@ paths:
   inbox_db: "data/user_data/inbox.db"
   contacts_db: "data/keys/contacts.db"
   keys_dir: "data/keys"
+
+# Peer collaboration between Aegis instances (off by default).
+collab:
+  # true = go online at startup (in the background; a missing relay never
+  # blocks or crashes the app, it retries and logs [mesh] lines).
+  collab_enabled: false
+  # The relay every peer connects to. Env AEGIS_NEXUS_URL overrides this.
+  nexus_url: "ws://127.0.0.1:7861"
+  # true = this Aegis also runs the relay itself (port taken from nexus_url),
+  # so no separate relay program is needed. Other machines set nexus_url to
+  # ws://<this machine>:<port>.
+  host_relay: false
+  # Interface the hosted relay listens on. 127.0.0.1 = this machine only;
+  # set 0.0.0.0 to accept peers from your network.
+  relay_host: "127.0.0.1"

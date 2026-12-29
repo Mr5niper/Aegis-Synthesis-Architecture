@@ -249,12 +249,13 @@ def _clean_assistant(text: str) -> str:
     return text.strip()
 
 class ReActAgent:
-    def __init__(self, llm: AsyncLocalLLM, tools: AsyncToolRegistry, mem: ConversationMemory, kb: LiteVectorStore, graph: LWWGraph, system_prompt: str, max_steps: int, inbox: MemoryInbox, user_profile: UserProfile, style_adapter: StyleAdapter, distill_facts: bool = True):
+    def __init__(self, llm: AsyncLocalLLM, tools: AsyncToolRegistry, mem: ConversationMemory, kb: LiteVectorStore, graph: LWWGraph, system_prompt: str, max_steps: int, inbox: MemoryInbox, user_profile: UserProfile, style_adapter: StyleAdapter, distill_facts: bool = True, feedback_store=None):
         self.llm, self.tools, self.mem, self.kb, self.graph, self.inbox = llm, tools, mem, kb, graph, inbox
         self.system_prompt, self.max_steps = system_prompt, max_steps
         self.profile = user_profile
         self.style_adapter = style_adapter
         self.distill_facts = distill_facts
+        self.feedback = feedback_store  # FeedbackStore or None
         # Per-session web-search consent, used only when 'Allow all sites' is OFF.
         # _web_consent: session_ids that have granted consent this session.
         # _pending_web: session_id -> the original user question that triggered
@@ -719,6 +720,39 @@ class ReActAgent:
                 break
         return "\n".join(bullets)
 
+    # Share of the context window the feedback block may use (it is also the
+    # first thing the context fitter trims, being last in the system message).
+    _FEEDBACK_CTX_SHARE = 0.15
+
+    def _profile_addon(self) -> str:
+        """The user profile's prompt text, unless Use my profile
+        (user_profile.enabled) is off; read every turn, so it applies live."""
+        up = getattr(getattr(self.tools, "cfg", None), "user_profile", None)
+        if up is not None and not getattr(up, "enabled", True):
+            return ""
+        return self.profile.get_system_prompt_addon()
+
+    async def _feedback_block(self, user: str) -> str:
+        """Past corrections / ratings on questions similar to this one, as
+        system-message text ('' when off, none similar, or on any error)."""
+        store = self.feedback
+        a = self.tools.cfg.assistant
+        if store is None or not getattr(a, "use_feedback", True):
+            return ""
+        t0 = _time.perf_counter()
+        try:
+            found = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: store.find_similar(user, float(getattr(a, "feedback_min_similarity", 0.75))))
+        except Exception as e:
+            print(f"[feedback] lookup failed: {type(e).__name__}: {e}")
+            return ""
+        n_ctx = int(getattr(self.llm, "n_ctx", 4096) or 4096)
+        block = store.prompt_block(found, max_chars=min(2400, int(n_ctx * self._FEEDBACK_CTX_SHARE) * 4))
+        ms = (_time.perf_counter() - t0) * 1000
+        print(f"[feedback] {len(found['corrections'])} correction(s), {len(found['good'])} good, "
+              f"{len(found['bad'])} bad similar; {len(block)} chars; {ms:.0f} ms")
+        return block
+
     async def _answer_with_research(self, session_id: str, user: str, full_system_prompt: str,
                                     history: list, rag: str, cancel: asyncio.Event,
                                     search_query: str = "", mem: tuple = ((), "", 0)):
@@ -822,7 +856,8 @@ class ReActAgent:
         hist_ids, summary, sum_last = mem
         messages = build_answer_messages(full_system_prompt, history, rag, observations, user,
                                          prior_context=prior, summary=summary,
-                                         facts=self._pinned_facts(session_id))
+                                         facts=self._pinned_facts(session_id),
+                                         feedback=await self._feedback_block(user))
         fit = {}
         read = _sources_read(observations)
         url_filter = _UnreadURLFilter({u for _t, u in read})
@@ -885,7 +920,7 @@ class ReActAgent:
             # else: fall through and treat the new message normally.
 
         # 2. Contextual system prompt parts, needed by every branch below.
-        profile_prompt = self.profile.get_system_prompt_addon()
+        profile_prompt = self._profile_addon()
         style_prompt = self.style_adapter.get_adapted_prompt_prefix()
         full_system_prompt = f"{_date_preamble()} {self.system_prompt} {profile_prompt} {style_prompt}".strip()
         # Real chat turns (cleaned, up to _HISTORY_ROWS; the context fitter keeps
@@ -936,7 +971,8 @@ class ReActAgent:
                 messages = build_answer_messages(full_system_prompt, history, rag, "", user,
                                                  prior_context=self._prior_context(session_id, user),
                                                  summary=summary,
-                                                 facts=self._pinned_facts(session_id))
+                                                 facts=self._pinned_facts(session_id),
+                                                 feedback=await self._feedback_block(user))
                 fit = {}
                 async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1,
                                                             stop=_ANSWER_STOP, cancel_event=cancel,
@@ -959,7 +995,7 @@ class ReActAgent:
     async def _fast_answer(self, session_id: str, user: str, cancel: asyncio.Event) -> AsyncGenerator[str, None]:
         """Single-generation answer for simple messages. No routing, no RAG, no
         distillation. Still records the turn so conversation history is intact."""
-        profile_prompt = self.profile.get_system_prompt_addon()
+        profile_prompt = self._profile_addon()
         style_prompt = self.style_adapter.get_adapted_prompt_prefix()
         full_system_prompt = f"{_date_preamble()} {self.system_prompt} {profile_prompt} {style_prompt}".strip()
         # Recent conversation as REAL chat turns for continuity (not flattened
@@ -969,7 +1005,8 @@ class ReActAgent:
         messages = build_answer_messages(full_system_prompt, history, "", "", user,
                                          prior_context=self._prior_context(session_id, user),
                                          summary=summary,
-                                         facts=self._pinned_facts(session_id))
+                                         facts=self._pinned_facts(session_id),
+                                         feedback=await self._feedback_block(user))
         full_answer = ""
         fit = {}
         async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1, stop=_ANSWER_STOP,

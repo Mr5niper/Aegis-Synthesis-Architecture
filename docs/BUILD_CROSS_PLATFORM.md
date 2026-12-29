@@ -55,7 +55,8 @@ The web dependencies in `requirements.txt` (`trafilatura` with `lxml`, and
 `ddgs` with `primp`) include compiled packages, so `--only-binary` needs a
 wheel for your platform; `lxml` and `primp` publish them for x86-64 Linux and
 Apple Silicon macOS. The spec bundles trafilatura's data files and the
-`ddgs.engines` modules on every platform; no extra step is needed.
+`ddgs.engines` modules, and lists the `uvicorn` and `websockets` submodules
+used by collaboration, on every platform; no extra step is needed.
 
 Notes specific to Linux:
 

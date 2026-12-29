@@ -1,13 +1,14 @@
 # src/main_headless.py
 import os, asyncio, uuid, base64
 from pathlib import Path
-from .core.config import load_config, ensure_dirs, ModelConfig
+from .core.config import load_config, ensure_dirs, ModelConfig, effective_nexus_url
 from .core.llm_async import AsyncLocalLLM
-from .secure.crypto import load_or_create_keys
+from .secure.crypto import load_or_create_identity
 from .secure.contacts import ContactManager
 from .mesh.p2p import P2P
 from .mesh.session import SessionManager
 from .mesh.protocol_kairos import Kairos
+from .mesh.runtime import MeshRuntime
 from .memory.vector_store import LiteVectorStore
 from .memory.conversation_store import ConversationMemory
 from .memory.graph_crdt import LWWGraph
@@ -15,14 +16,12 @@ from .memory.inbox import MemoryInbox
 from .tools.registry_async import AsyncToolRegistry
 from .agent.react_async import ReActAgent
 from .services.session_exec import SessionExec
-from .services.sync import SyncService
 from .utils.download import download_file
 from .core.model_manager import ModelManager
 from .core.user_profile import UserProfile
 from .learning.style_adapter import StyleAdapter # Added for ReActAgent
 
 MODEL_THREADS = max(2, os.cpu_count() or 2)
-NEXUS_URL = os.getenv("AEGIS_NEXUS_URL", "ws://127.0.0.1:7861")
 
 async def main_async():
     cfg = load_config()
@@ -57,11 +56,11 @@ async def main_async():
     user_profile = UserProfile(cfg.user_profile.path) # For prompt generation
     style_adapter = StyleAdapter() # For prompt generation
 
-    peer_id = f"agent-{uuid.uuid4().hex[:6]}"
-    ed_sk, ed_vk = load_or_create_keys(peer_id, cfg.paths.keys_dir)
-    p2p = P2P(peer_id, NEXUS_URL, ed_sk)
-
+    peer_id, ed_sk, ed_vk = load_or_create_identity(cfg.paths.keys_dir)
     contacts = ContactManager(cfg.paths.contacts_db)
+    nexus_url = effective_nexus_url(cfg)
+    p2p = P2P(peer_id, nexus_url, ed_sk, trusted_vk_b64=contacts.get_verify_key)
+
     def get_trusted_vk(pid: str):
         from nacl.signing import VerifyKey
         vk_b64 = contacts.get_verify_key(pid)
@@ -69,7 +68,6 @@ async def main_async():
 
     sessions = SessionManager(p2p, ed_sk, get_trusted_vk)
     kairos = Kairos(sessions, contacts)
-    sync = SyncService(graph, p2p)
     tools = AsyncToolRegistry(kb, cfg, peer_client=p2p)
     
     agent = ReActAgent(
@@ -83,14 +81,22 @@ async def main_async():
         return False
     sessions.on_consent_request = consent_cb
 
-    SessionExec(sessions).register_kb(kb)
+    session_exec = SessionExec(sessions)
+    session_exec.register_kb(kb)
+    session_exec.register_config(cfg)
 
-    await p2p.connect()
-    asyncio.create_task(sessions.start_maintenance())
+    # Headless mode exists to be a peer: always go online (host_relay is
+    # still read from config).
+    cfg.collab.collab_enabled = True
+    mesh = MeshRuntime(cfg, p2p, sessions)
+    await mesh.start()
 
-    print(f"[Headless] {peer_id} online. Nexus={NEXUS_URL}. Press Ctrl+C to stop.")
-    while True:
-        await asyncio.sleep(3600)
+    print(f"[Headless] {peer_id} online. Nexus={nexus_url}. Press Ctrl+C to stop.")
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await mesh.stop()
 
 def main():
     asyncio.run(main_async())

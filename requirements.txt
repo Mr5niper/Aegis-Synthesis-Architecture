@@ -31,10 +31,14 @@
 #  dependency. Pinning an older numpy forced a source build and the stdalign.h
 #  failure above, so it is intentionally left to torch.
 #
-#  pydantic, gradio-client, websockets, and audioop-lts are NOT pinned here:
-#  gradio 5.50.0 constrains all of them itself (pydantic<=2.12.3, gradio-client
-#  ==1.14.0, websockets>=13,<16, and audioop-lts for Python 3.13). Pinning them
-#  separately would only risk conflicting with gradio's own requirements.
+#  pydantic, gradio-client, and audioop-lts are NOT pinned here: gradio 5.50.0
+#  constrains them itself (pydantic<=2.12.3, gradio-client==1.14.0, and
+#  audioop-lts for Python 3.13). Pinning them separately would only risk
+#  conflicting with gradio's own requirements.
+#
+#  websockets IS pinned (below, 15.0.1): the mesh imports it directly, and
+#  15.0.1 is the version it was tested with. It is inside gradio's own range
+#  (websockets>=13,<16), so the pin does not conflict.
 #
 #  If installing manually, run those two commands first, then:
 #    pip install -r requirements.txt
@@ -71,3 +75,5 @@ pygetwindow==0.0.9
 pynacl==1.6.2
 fastapi==0.138.1
 uvicorn==0.49.0
+# Mesh client (src/mesh/p2p.py) and the in-process relay; see the header.
+websockets==15.0.1

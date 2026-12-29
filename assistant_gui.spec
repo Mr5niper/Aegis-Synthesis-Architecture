@@ -101,6 +101,10 @@ hiddenimports = [
 # ddgs finds its search engines at runtime (pkgutil.iter_modules), which
 # PyInstaller cannot see, so list them explicitly or the exe has no engines.
 hiddenimports += collect_submodules('ddgs.engines')
+# Peer collaboration: the in-process relay (collab.host_relay) runs uvicorn,
+# which loads its protocol classes by name, and the mesh client uses the
+# websockets package's lazily imported asyncio client. List them explicitly.
+hiddenimports += collect_submodules('uvicorn') + collect_submodules('websockets')
 
 for _pkg in ('gradio', 'gradio_client', 'safehttpx', 'groovy'):
     _d, _b, _h = collect_all(_pkg)

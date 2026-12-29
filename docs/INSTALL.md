@@ -208,27 +208,36 @@ Main chat area: the conversation, the message box, and the Send/Stop/Clear/Expor
 
 Right sidebar:
 - Suggestions: output from the proactive agents, with a "Use Last Suggestion" button. (Proactive agents are off by default; see below.)
+- Assistant settings: system prompt (Reset to default), web lookup time limit, page reuse times, Suggest facts about me for the Memory Inbox, Use my profile, Proactive suggestions with quiet hours and suggestions per minute, and a read-only Advanced (restart required) section. Press Save assistant settings; changes apply from the next message.
 - Models: switch between "default" (faster) and "large" (more capable). The dropdown shows the active model.
 - Web Access: turn on "Enable web access" (the master switch, off at each start) to let Aegis use the internet, then either allow all sites or edit the allowed-domains list, and pick a search provider (Tavily works with no key). Changes save automatically.
-- Memory Inbox: approve facts before they are stored.
-- Collaboration Requests: for multi-device use; can be ignored on a single device.
-- Contacts and Identity: for secure peer-to-peer features.
-- Training Data: LoRA fine-tuning progress.
+- Memory Inbox: approve facts before they are stored. Pending facts are listed when the page loads; press Refresh to see facts added since.
+- Local Identity: your Peer ID, Verify Key and fingerprint, to give to a person you collaborate with.
+- Contacts & Collaboration: contacts, incoming collaboration requests (Approve/Decline), invites, the Ask peer box and the session log. Used only when collaboration is turned on (see Multi-Device Collaboration below); can be ignored on a single device.
+- Feedback & Learning: whether your ratings and corrections are used in answers and how similar a question must be, style learning, your saved feedback and corrections, and an export of the corrections. See Rating Responses below.
 
 ### Rating Responses
-Use Good, Bad, or Needs Correction under each response. Good and Bad record quick feedback. Needs Correction reveals a box where you type the corrected answer; pressing Enter logs it to data/training/corrections.jsonl for later LoRA fine-tuning.
+Use Good, Bad, or Needs Correction under each response. Needs Correction reveals a box where you type the corrected answer; press Enter to save it. Ratings are saved in data/conversations/feedback.db, and rating the same answer again replaces the earlier rating.
+
+With "Use my feedback in answers" on (Feedback & Learning panel, on by default), each new question is compared with the questions you rated. For similar ones (similarity at or above the slider value, default 0.75), the model is given up to two of your corrections to follow, one answer you rated bad to avoid, and one answer you rated good as an example of the style and detail you like. This adds only a few milliseconds per message.
+
+Corrections you saved in older versions (data/training/corrections.jsonl) are imported once on the first start; the old file is left in place.
+
+Style learning (on by default) adapts the reply length and tone to how you write, after 5 messages, from your last 200; it is stored in data/user_data/style_patterns.json. Turn it off or press Reset style in the same panel.
 
 ### Memory System
-Aegis uses consent-based memory. During chat it may distill facts about you (only when distill_facts is on, and only on turns that looked something up). Those appear in the Memory Inbox as pending. You must approve them before they are stored and used in future conversations.
+Aegis uses consent-based memory. During chat it may distill facts about you (only when "Suggest facts about me for the Memory Inbox" is on in Assistant settings, distill_facts in config.yaml, and only on turns that looked something up). Those appear in the Memory Inbox as pending (press Refresh in the inbox to see new ones). You must approve them before they are stored and used in future conversations.
 
 Separately, within a conversation Aegis keeps track of what was said. As many recent turns as fit the model's context are sent with each message. Older turns are condensed into a short summary, and facts you stated (names, numbers, dates, decisions, preferences) are pinned, up to 15 per conversation, with a newer value replacing an older one. This upkeep runs in the background only after 3 seconds of quiet and stops as soon as you send a message, so replies never wait for it.
 
 ### Proactive Agents
-Two background agents exist: Sentinel (clipboard and active-window suggestions) and Curator (periodic knowledge-base suggestions). They are disabled by default because they run the model in the background alongside the chat and add latency. They use whichever model is currently active.
+Two background agents exist: Sentinel (clipboard and active-window suggestions) and Curator (suggestions from your saved facts). They are disabled by default because they run the model in the background alongside the chat and add latency. They use whichever model is currently active.
 
-To enable them, set proactive_enabled: true in config.yaml (and leave the AEGIS_PROACTIVE environment variable unset or not equal to 0).
+When on, Sentinel reads your clipboard (the first 500 characters) and the title of the active window every 3 seconds and sends them to the local model only, never to peers or the web; anything you copy, a password too, goes into that local prompt. Both agents use the chat model, so a chat can wait behind them, and they may load the model before you chat.
 
-To keep them off you do not need to do anything. To force them off even if enabled in config:
+To enable them, tick Proactive suggestions in Assistant settings and press Save assistant settings. They start at once (no restart); reload the page to see the Proactive Feed, which shows the last 15 suggestions, updated every 2 seconds. Unticking stops them at once. Quiet hours (start and end, 0-23; equal values mean none) and Suggestions per minute are in the same panel.
+
+To keep them off you do not need to do anything. To force them off even if turned on in the panel:
 ```bash
 # Windows
 $env:AEGIS_PROACTIVE = "0"
@@ -296,37 +305,63 @@ curl -L -o models/Llama-3.2-3B-Instruct-Q4_K_M.gguf "https://huggingface.co/bart
 
 For the large model, use the Mistral-7B-Instruct-v0.3-Q4_K_M.gguf URL from config.yaml the same way.
 
-### "Connection refused" at startup
-P2P networking (the Nexus relay) is not running. Single-user mode does not need it; the relevant background connection is disabled by default. To run the relay for multi-device use:
-```bash
-uvicorn src.nexus_server:app --host 127.0.0.1 --port 7861
-```
+### "[mesh] relay ... not reachable" in the console
+Collaboration is on but the relay at the relay address is not running or not reachable. Aegis keeps working and retries in the background. In Contacts & Collaboration, check **Collaboration status**, the **Relay address**, and that one machine has **Host the relay on this PC** ticked (or runs the relay on its own as shown under Multi-Device Collaboration); also check the firewall on the relay machine. If you do not use collaboration, untick **Enable collaboration** and press **Save and apply**.
+
+### "[mesh] relay refused peer id ..."
+The relay already has a different key recorded for your Peer ID (it remembers which key first used each ID). This happens if your keys in `data/keys` were replaced while the relay kept the old record. On the relay machine, stop the relay and remove your ID's line from `relay_owners.json` (in `data`, or the `--state` file), then start it again.
 
 ---
 
 ## 7. Advanced Features
 
 ### Multi-Device Collaboration
-Aegis supports secure peer-to-peer collaboration between trusted devices.
-1. Start the Nexus relay on one machine:
-   ```bash
-   uvicorn src.nexus_server:app --host 0.0.0.0 --port 7861
-   ```
-2. Point each device at the relay:
-   ```bash
-   AEGIS_NEXUS_URL=ws://relay-ip:7861 python -m src.main_gui
-   ```
-3. Exchange verify keys: open the Identity panel on each device, copy the base64 verify key, and confirm fingerprints out-of-band.
-4. Add contacts: open the Contacts panel, add the peer ID, alias, and verify key, then Trust Contact.
-5. Collaborate: click Invite to Collaborate, set the scope (allowed tools), and accept on the other device.
+Two Aegis instances can collaborate through a relay. It is off by default. Turn it on in the GUI: the settings are at the top of **Contacts & Collaboration**.
+1. On the machine that will run the relay, tick **Enable collaboration** and **Host the relay on this PC**, and leave **Relay address** at `ws://127.0.0.1:7861` (the relay listens on the port in that address). To accept the other machine, set **Who can reach my relay** to **My network** and allow TCP port 7861 in that machine's firewall for the local network only. Do not expose the relay to the internet.
+2. On the other machine, tick **Enable collaboration** and set **Relay address** to `ws://<relay machine IP>:7861`.
+3. Press **Save and apply** on each. Changes take effect at once (no restart); **Collaboration status** shows the connection, the number of peers and whether your relay is running. Then follow "Collaborating with another Aegis" in the README: exchange Peer ID and Verify Key from Local Identity, confirm fingerprints, add and trust each other in Contacts & Collaboration, invite with a scope, approve, and use Ask peer.
+
+The panel saves these settings to `config.yaml`, rewriting the file without its comments:
+```yaml
+collab:
+  collab_enabled: false     # Enable collaboration
+  nexus_url: "ws://127.0.0.1:7861"   # Relay address (ws:// or wss://, host and port, no path)
+  host_relay: false         # Host the relay on this PC (only while collaboration is on)
+  relay_host: "127.0.0.1"   # Who can reach my relay: 127.0.0.1 = This PC only, 0.0.0.0 = My network,
+                            #   or one IPv4 address of this PC (set here; the panel then offers it)
+```
+The `AEGIS_NEXUS_URL` environment variable, if set, replaces the relay address (the status line says so), including the port a hosted relay listens on.
+
+The relay can also run on its own (from source):
+```bash
+python -m src.nexus_server --host 127.0.0.1 --port 7861 --state data/relay_owners.json
+```
+Use `--host 0.0.0.0` (with the firewall rule above) to serve other machines. The relay makes each client prove with its key that it owns its Peer ID, remembers which key owns each ID in the `--state` file (default `data/relay_owners.json`; when started with the uvicorn CLI, `AEGIS_RELAY_STATE` or that default, and add `--ws-max-size 262144`; the relay hosted by Aegis keeps it in `data/relay_owners.json`), forwards only collaboration messages up to 256 KiB, and rate-limits each connection. It only forwards encrypted messages, but it sees which Peer IDs are connected and when they talk, so run it on a network you trust.
+
+#### Two instances on one PC
+To try collaboration on one computer, run two copies of Aegis, each from its own folder (its own `config.yaml`, `data` and identity keys; for `Aegis.exe`, copy the whole folder). Both use port 7860 by default, so start the second one on another port. Two environment variables control this:
+- `AEGIS_GUI_PORT`: the port the app listens on (default `7860`). The app is then at `http://127.0.0.1:<port>`.
+- `AEGIS_NO_BROWSER=1`: do not open the browser at startup (open the address yourself).
+
+```bash
+# Windows (PowerShell), in the second copy's folder
+$env:AEGIS_GUI_PORT = "7870"
+.\Aegis.exe            # or: python -m src.main_gui
+
+# macOS/Linux
+AEGIS_GUI_PORT=7870 python -m src.main_gui
+```
+Let only one copy host the relay; the other keeps **Relay address** at `ws://127.0.0.1:7861`. Assistant settings > Advanced (restart required) shows the port each copy is using.
 
 ### Headless Mode
 Run without a GUI:
 ```bash
 python -m src.main_headless
 ```
+Headless mode always connects to the relay (it ignores `collab_enabled`; `nexus_url` and `host_relay` still apply). With no one to approve them, it declines every incoming collaboration invite, and it does not answer peer questions.
 
 ### Code Execution (experimental)
+Assistant settings > Advanced (restart required) shows whether it is on. It cannot be turned on from the app.
 Aegis can run Python in a sandbox. This is experimental and not fully secure; only enable on trusted systems.
 1. In config.yaml set:
    ```yaml
@@ -335,11 +370,8 @@ Aegis can run Python in a sandbox. This is experimental and not fully secure; on
    ```
 2. Restart Aegis.
 
-### LoRA Fine-Tuning
-1. Rate responses and provide corrections when needed.
-2. Corrections are logged to data/training/corrections.jsonl.
-3. After enough corrections (default 50), a training set is prepared.
-4. Open the Training Data accordion, click Refresh Status, and copy the generated training script to run externally.
+### Exporting corrections for fine-tuning
+Aegis does not fine-tune models. If you want to train a model on your corrections with a separate tool, press Export for fine-tuning in Feedback & Learning: it writes data/training/corrections_export.jsonl, one {"instruction", "output"} pair per line, oldest first. Fine-tuning in practice needs an NVIDIA GPU, and the result must be converted to GGUF to use it in Aegis. Corrections already improve answers without this, through "Use my feedback in answers".
 
 ### Configuration Reference (config.yaml)
 
@@ -367,6 +399,9 @@ assistant:
     - "wikipedia.org"
     - "pypi.org"
   allow_code_exec: false
+  use_feedback: true           # Use my feedback in answers (Feedback & Learning)
+  feedback_min_similarity: 0.75  # How similar a question must be (0.5-0.95)
+  style_learning: true         # Style learning
   # Optional, not in the shipped config.yaml (defaults shown):
   web_cache_ttl_min: 720       # minutes a page read by fetch_url is reused
   research_cache_ttl_min: 60   # minutes a page read by a web search is reused

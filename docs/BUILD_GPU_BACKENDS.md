@@ -192,3 +192,8 @@ first turn.
   hidden imports (ddgs finds its engines at runtime, which PyInstaller cannot
   see). If web pages come back as whole-page text or DuckDuckGo finds nothing
   only in the exe, check those entries in assistant_gui.spec.
+- For collaboration the spec lists every `uvicorn` and `websockets` submodule as
+  hidden imports: the in-process relay (`collab.host_relay`) runs uvicorn,
+  which loads its protocol classes by name, and the relay client uses the
+  websockets asyncio client. If collaboration works from source but `[mesh]`
+  lines in the exe report import errors, check those entries.

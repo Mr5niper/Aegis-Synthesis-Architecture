@@ -209,8 +209,24 @@ class AsyncLocalLLM:
 
     async def generate_async(self, *args, **kwargs) -> str:
         async with self._sem:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(None, lambda: self._generate_blocking(*args, **kwargs))
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(None, lambda: self._generate_blocking(*args, **kwargs))
+            # If the caller is cancelled (Stop button, proactive agents turned
+            # off, shutdown), llama.cpp keeps running in its thread. Hold the
+            # semaphore until that thread is done, or the next call (or a
+            # model unload) would touch the non-reentrant model concurrently.
+            cancelled = False
+            while True:
+                try:
+                    result = await asyncio.shield(fut)
+                    break
+                except asyncio.CancelledError:
+                    if fut.done():
+                        raise
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError()
+            return result
 
     async def _stream_tokens(
         self,
