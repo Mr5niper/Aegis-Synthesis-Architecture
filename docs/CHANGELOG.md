@@ -1,6 +1,6 @@
 # AEGIS SYNTHESIS ARCHITECTURE CHANGELOG
 
-## Unreleased
+## v1.5.0.0 - [current]
 
 This update makes web answers more reliable and safer, keeps every prompt inside the model's context window, gives the assistant a memory of long conversations, makes ratings and corrections actually change later answers, and makes collaboration between two Aegis instances usable and safe. Web Access and collaboration both start OFF.
 
@@ -79,7 +79,7 @@ This update makes web answers more reliable and safer, keeps every prompt inside
 - **New dependencies (`requirements.txt`, `assistant_gui.spec`):** Added `trafilatura==2.4.0` (pulls in lxml, courlan, htmldate and dateparser) and `ddgs==9.16.1` (pulls in primp); removed `duckduckgo-search`. The spec bundles trafilatura's data files and lists `ddgs`, `primp`, `trafilatura` and every `ddgs.engines` submodule as hidden imports, since ddgs discovers its engines at runtime.
 - **Collaboration in the executable (`assistant_gui.spec`):** Every `uvicorn` and `websockets` submodule is listed as a hidden import, so the in-process relay (`host_relay`) and the relay client work in the frozen exe. No new packages.
 
-## v1.4.0.0 - [current]
+## v1.4.0.0
 
 This release makes web access, the decision to search, and the assistant's memory of the conversation work together end to end. Web access is a user-controlled capability that stays off until turned on; the model decides for itself when a lookup is needed and writes its own query; single pages and search results are grounded in real page text; and the reply model sees the actual conversation so follow-ups make sense.
 

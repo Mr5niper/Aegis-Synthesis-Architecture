@@ -1,7 +1,7 @@
 # Aegis Synthesis Architecture - Technical Reference Manual
 
-**Version:** 1.4.0.0  
-**Date:** July 2026  
+**Version:** 1.5.0.0  
+**Date:** December 2026  
 
 ---
 
@@ -662,7 +662,7 @@ This document should be sufficient to build, operate, extend, and reason about t
 **Document Information:**
 
 **Title:** Aegis Synthesis Architecture - Technical Reference Manual  
-**Version:** 1.4.0.0  
-**Date:** July 2026  
+**Version:** 1.5.0.0  
+**Date:** December 2026  
 
 ---
