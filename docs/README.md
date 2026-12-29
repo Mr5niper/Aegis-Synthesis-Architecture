@@ -77,12 +77,19 @@ side by side in the extracted folder; just leave them that way.
 
 Double-click `Aegis.exe`.
 
-A black console window opens and stays open while Aegis runs - that is normal,
-leave it open. After a few moments your web browser opens automatically to the
-app at `http://127.0.0.1:7860`. If it does not open on its own, open your browser
-and go to that address manually.
+Aegis opens in its own window. A "Starting Aegis..." screen shows what it is
+doing (on the first run, the model download progress), then the app appears in
+the same window. To quit, close the window. Links in answers, such as the
+sources, open in your normal web browser.
 
-To quit, close the browser tab and then close the black console window.
+The window uses Microsoft Edge WebView2, which is part of Windows 10 and 11. If
+it is missing, Aegis opens the way earlier versions did: a black console window
+that stays open while Aegis runs (leave it open) and your web browser at
+`http://127.0.0.1:7860`. If the browser does not open on its own, go to that
+address yourself. To quit, close the browser tab and then the console window.
+
+In its own window, Aegis writes what it is doing to `data\logs\aegis.log` next
+to `Aegis.exe` (in the console version it shows in the console instead).
 
 ### Windows SmartScreen warning
 
@@ -97,9 +104,10 @@ The very first run is the slow one. In order, it will:
 
 1. Download both AI models - the default (about 2 GB) and the larger one
    (about 4 GB), roughly 6 GB in total. This can take a while depending on your
-   internet speed. The console shows download progress.
+   internet speed. The Starting Aegis screen (or the console) shows download
+   progress.
 2. Download a small text-processing model (a few seconds to a minute).
-3. Load the models and open your browser to the app.
+3. Load the models and open the app.
 
 The models are saved into a `models` folder created next to `Aegis.exe`, so the
 download only happens once. A `data` folder is also created next to the exe to
@@ -107,7 +115,8 @@ store your conversations and settings. Every later launch starts in well under a
 minute (no downloads, just loading the models).
 
 If nothing seems to happen for a while on first run, it is almost certainly the
-model download in progress - watch the console window for activity.
+model download in progress - the Starting Aegis screen (or the console window)
+shows its progress.
 
 ## Using Aegis
 
@@ -302,18 +311,33 @@ The only time Aegis reaches the internet on its own is:
 
 ## Troubleshooting
 
-**The black console window closed immediately.**
+**Aegis closed immediately, or a box says "Aegis could not start".**
 `config.yaml` is probably not next to `Aegis.exe`, or the folder is not writable.
 Make sure both files are together in a normal folder (not Program Files), and try
-again.
+again. The box says what went wrong (for example an error in `config.yaml` and
+its line); the full details are in `data\logs\aegis.log`.
 
-**The browser did not open.**
+**The Aegis window stays blank.**
+If WebView2 is missing, Aegis uses the console and browser instead, so a blank
+window means WebView2 is installed but not working. Repair or reinstall the
+Microsoft Edge WebView2 Runtime from Microsoft, or use the browser: open
+PowerShell in the Aegis folder and run `$env:AEGIS_BROWSER = "1"; .\Aegis.exe`.
+If the window cannot start at all, Aegis switches to the console and browser by
+itself after about 20 seconds.
+
+**Aegis says "Aegis is already running".**
+Aegis is already open (look in the taskbar). Only one copy can use a port; to
+run a second copy, see "Two instances on one PC" in INSTALL. In the window
+version this is a box; in the console version the console shows it and waits
+for a key.
+
+**The browser did not open** (console version).
 Open it yourself and go to `http://127.0.0.1:7860`. Make sure the console window
 is still open.
 
 **First run is stuck / taking forever.**
-It is downloading the model. Watch the console window - if there is activity, let
-it finish. A slow connection can make the first run take several minutes.
+It is downloading the model. Watch the Starting Aegis screen (or the console
+window) - if there is progress, let it finish. A slow connection can make the first run take several minutes.
 
 **It says it cannot download the model.**
 Check your internet connection and try again. If your network blocks the
@@ -361,7 +385,8 @@ python -m src.main_gui
 `torch` and `llama-cpp-python` are not listed in `requirements.txt`; they install
 from their own CPU wheel indexes (see the comments in `requirements.txt`). The
 first run downloads both models (about 6 GB total) into the `models` folder, then
-opens your browser to `http://127.0.0.1:7860`.
+opens your browser to `http://127.0.0.1:7860`. Run from source, Aegis always uses
+the browser; set `AEGIS_WINDOW=1` to try its own window (Windows only).
 
 ## Build the Windows executable
 

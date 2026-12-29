@@ -234,7 +234,7 @@ def mount_web_access(root_blocks: gr.Blocks, cfg: "AppConfig", policy):
             [enable_web_cb, allow_all_cb, domains_box, provider_radio, tavily_key_box],
             queue=False)
 
-def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contacts, kairos, inbox: MemoryInbox, graph: LWWGraph, sync_service: SyncService, broker: ConsentBroker = None, identity=None, style_adapter: StyleAdapter = None, model_names: list[str] = None, on_switch_model=None, cfg=None, policy=None, ask_service=None, peer_log=None, lifespan=None, mesh=None, feedback_store=None, get_active_model=None, proactive_enabled=False, assistant_hooks=None):
+def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contacts, kairos, inbox: MemoryInbox, graph: LWWGraph, sync_service: SyncService, broker: ConsentBroker = None, identity=None, style_adapter: StyleAdapter = None, model_names: list[str] = None, on_switch_model=None, cfg=None, policy=None, ask_service=None, peer_log=None, lifespan=None, mesh=None, feedback_store=None, get_active_model=None, proactive_enabled=False, assistant_hooks=None, block=True):
     
     # Theme + palette. We build on gr.themes.Base (which, unlike Soft, carries
     # no purple defaults) with a blue primary hue, then pin exact colors for
@@ -690,12 +690,15 @@ def launch_gui(agent_factory: Callable, subscribe_suggestions: Callable, contact
                 if feed["task"] is not None:
                     feed["task"].cancel()
 
+    # block=False (desktop window): return once the server runs, no browser.
     demo.queue().launch(
         server_name="127.0.0.1",
         server_port=int(os.getenv("AEGIS_GUI_PORT", "7860")),   # a second instance needs its own port
         show_api=False,        # avoid gradio_client get_api_info() schema bug ('bool' is not iterable)
         show_error=True,
-        inbrowser=os.getenv("AEGIS_NO_BROWSER", "") != "1",
+        inbrowser=block and os.getenv("AEGIS_NO_BROWSER", "") != "1",
+        prevent_thread_lock=not block,
         # The mesh (P2P/sessions) runs on Gradio's own event loop, started here.
         app_kwargs={"lifespan": app_lifespan} if app_lifespan else None,
     )
+    return demo

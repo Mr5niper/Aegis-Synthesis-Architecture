@@ -1,4 +1,4 @@
-import os, asyncio, uuid, base64, signal, contextlib
+import os, asyncio, uuid, base64, signal, contextlib, threading
 from datetime import timedelta
 import sys # Added for dependency check and graceful shutdown
 from pathlib import Path
@@ -38,6 +38,7 @@ from .proactive.controller import ProactiveController
 
 from .ui.gui import launch_gui
 from .ui.consent import ConsentBroker
+from .ui import desktop
 
 from .utils.download import download_file
 from .utils.hardware import detect_hardware, plan_model_params, describe as describe_hw
@@ -65,6 +66,8 @@ def check_optional_dependencies():
         print("Install optional dependencies: pip install pyperclip pygetwindow\n")
 
 def install_shutdown(p2p, sentinel, curator):
+    if threading.current_thread() is not threading.main_thread():
+        return  # desktop window: closing the window shuts Aegis down (ui/desktop.py)
     loop = asyncio.get_event_loop()
     stop = asyncio.Event()
     stop_events.append(stop)
@@ -160,7 +163,7 @@ def _cleanup_orphaned_meipass():
             # In use by a live instance, or a permission issue - leave it.
             pass
 
-def main():
+def _run(block: bool = True):
     # When running as a PyInstaller-built exe, the process working directory is
     # wherever the user launched from (e.g. C:\Windows\System32 for a shortcut),
     # NOT where Aegis.exe lives. Every path in this app (models/, data/*, keys,
@@ -439,7 +442,8 @@ def main():
             return f"Unknown model: {name}"
         return f"Switched to: {name} (loads on next use)"
 
-    launch_gui(
+    return launch_gui(
+        block=block,
         agent_factory=agent_factory,
         subscribe_suggestions=subscribe_suggestions,
         contacts=contacts,
@@ -464,6 +468,38 @@ def main():
         assistant_hooks={"sync": sync_assistant_runtime, "proactive": proactive.set,
                          "running": proactive.running},
     )
+
+def main():
+    """The Windows exe started without a console opens in its own window when
+    the WebView2 Runtime is installed (ui/desktop.py). Otherwise, and when run
+    from source, Aegis starts as before: console window plus the browser."""
+    if desktop.use_window():
+        port = int(os.getenv("AEGIS_GUI_PORT", "7860"))
+        if not desktop.hold_instance(port):
+            desktop.message_box(f"Aegis is already running at http://127.0.0.1:{port}\n\n"
+                                "To run a second copy, start it from its own folder with "
+                                "AEGIS_GUI_PORT set to another port.")
+            return
+        app = {}
+
+        def start():
+            app["demo"] = _run(block=False)
+            return f"http://127.0.0.1:{port}/"
+
+        def close():
+            if app.get("demo") is not None:
+                app["demo"].close()   # runs the server's shutdown (mesh, proactive agents)
+
+        result = desktop.run_window(start, close)
+        if result != "fallback":
+            desktop.exit_now(1 if result == "failed" else 0)
+        print("[window] WebView2 did not start; opening in the browser instead.")
+    desktop.attach_console()
+    port = int(os.getenv("AEGIS_GUI_PORT", "7860"))
+    if not desktop.hold_instance(port):   # True if window mode already took it
+        desktop.already_running_console(port)
+        return
+    _run()
 
 if __name__ == "__main__":
     main()

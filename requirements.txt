@@ -70,6 +70,18 @@ PyInstaller==6.21.0
 # Proactive Agents
 pyperclip==1.11.0
 pygetwindow==0.0.9
+# Aegis's own window (src/ui/desktop.py): pywebview draws the UI with
+# Microsoft Edge WebView2 (part of Windows 10/11) through WinForms, which
+# needs pythonnet/clr_loader. proxy_tools ships only as an sdist (pure Python),
+# hence --no-binary proxy_tools in BUILD_EXE.bat / build_executable.py.
+# Windows only (the window is used only on Windows; macOS/Linux open the browser).
+# bottle is pywebview's internal static server. typing_extensions, cffi and
+# pycparser are left to the resolver (gradio / pynacl already require them).
+pywebview==6.2.1; sys_platform == "win32"
+pythonnet==3.2.1; sys_platform == "win32"
+clr_loader==0.3.1; sys_platform == "win32"
+bottle==0.13.5; sys_platform == "win32"
+proxy_tools==0.1.0; sys_platform == "win32"
 
 # Secure Mesh Network
 pynacl==1.6.2

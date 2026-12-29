@@ -74,10 +74,11 @@ ASA is designed for privacy, reliability, and extensibility. It treats a single 
 
 ### UI
 - Gradio web app with chat, suggestions, model switcher (dropdown reflects the active model; no status box), an in-app Web Access panel that saves automatically, memory inbox, consent panel, Feedback & Learning panel, identity panel, contacts/collaboration panel, and a blue light/dark theme
+- Windows executable opens in its own window (pywebview + Microsoft Edge WebView2), falling back to a console plus the browser
 - Headless/server mode for non-interactive nodes
 
 ### Build and Ops
-- PyInstaller packaging
+- PyInstaller packaging (no console; output in `data/logs/aegis.log` when windowed)
 - Health endpoint for the Nexus relay
 - Config validation and optional-dependency checks at startup
 - WAL + busy_timeout for all SQLite stores
@@ -145,6 +146,7 @@ ASA is designed for privacy, reliability, and extensibility. It treats a single 
 - `contacts_panel.py`: Contacts (status, fingerprints), incoming collaboration requests with Approve/Decline, invitations
 - `peer_ask_panel.py`: Ask peer box and the collaboration session log
 - `identity_panel.py`: Display peer ID, verify key base64 and fingerprint for TOFU
+- `desktop.py`: the exe's own window. `setup_stdio` (sends output to `data/logs/aegis.log` when there is no console), `webview2_available` (registry check, done before importing pywebview, which would otherwise fall back to the Internet Explorer engine), `use_window`, `hold_instance` (per-port mutex), `run_window` (splash, link guard, close handling), `attach_console` (the console + browser fallback)
 - `consent.py`: ConsentBroker holding pending requests (peer, alias, fingerprint, scope, deadline) until Approve/Decline or timeout
 
 #### Utils (`src/utils`)
@@ -153,7 +155,8 @@ ASA is designed for privacy, reliability, and extensibility. It treats a single 
 - `hardware.py`: Runtime hardware detection (CPU threads, RAM, GPU vendor and VRAM) and per-model parameter planning (n_threads, n_ctx, n_gpu_layers). Sizes context from VRAM on a GPU build and from RAM on a CPU build, treats config ctx_size as a floor, caps at the model trained maximum, and prints `[hardware]` and `[ctx]` lines at startup.
 
 #### Entry Points
-- `main_gui.py`: GUI orchestration; lazy model registration; config validation; shutdown hooks; background tasks; UI launch; async model switching (unload/lazy-load)
+- `aegis_launcher.py`: the executable's entry point; calls `desktop.setup_stdio()` before importing the app, then `main_gui.main()`
+- `main_gui.py`: chooses the desktop window or console + browser (`main`); GUI orchestration; lazy model registration; config validation; shutdown hooks; background tasks; UI launch; async model switching (unload/lazy-load)
 - `main_headless.py`: Headless node; always connects to the relay; declines every invite (no one to approve) and does not answer asks
 - `nexus_server.py`: WebSocket relay: key-challenge authentication of peer IDs, ID-to-key bindings persisted to a JSON state file, forwarding of `kairos_*` messages only, 256 KiB frames, per-connection rate limit, health endpoint
 
@@ -374,7 +377,8 @@ python -m src.main_gui
 ```
 - Turn on Enable collaboration in Contacts & Collaboration to go online, and set Relay address (`collab.nexus_url`) to point to a remote relay; `AEGIS_NEXUS_URL=ws://<relay-ip>:7861` overrides the address
 - `AEGIS_PROACTIVE=0` to disable background agents
-- `AEGIS_GUI_PORT=<port>` to serve the GUI on another port (default 7860; a second instance on the same PC needs its own port and its own folder), `AEGIS_NO_BROWSER=1` to not open the browser at startup
+- `AEGIS_GUI_PORT=<port>` to serve the GUI on another port (default 7860; a second instance on the same PC needs its own port and its own folder), `AEGIS_NO_BROWSER=1` to open neither the browser nor the window at startup
+- `AEGIS_WINDOW=1` to use the desktop window from source (the exe uses it by default), `AEGIS_BROWSER=1` to force the console + browser
 
 **Agent headless:**
 ```bash
@@ -390,6 +394,14 @@ python build_executable.py
 ```
 - `dist/Aegis/` contains the binary and bundled assets
 - `assistant_gui.spec` includes hiddenimports for gradio/fastapi/uvicorn/nacl and the web stack (`ddgs`, `primp`, `trafilatura`, plus every `ddgs.engines` submodule, which ddgs discovers at runtime where PyInstaller cannot see them), bundles trafilatura's data files (it reads `settings.cfg` at import), and collects the llama_cpp native libraries; the models and data folders are NOT bundled (they are created next to the executable at runtime)
+- The exe is built with `console=False`. The spec lists `webview` submodules except the Qt, GTK, macOS, CEF and Android backends (excluded, with PySide6/PyQt5/PyQt6/gi/cefpython3), and `clr`, `clr_loader`, `pythonnet`; pywebview's hook adds the WebView2 loader DLLs. `pywebview` 6.2.1, `pythonnet` 3.2.1, `clr_loader` 0.3.1, `bottle` 0.13.5 and `proxy_tools` 0.1.0 are Windows-only pins in requirements.txt (proxy_tools installs from sdist)
+
+**Desktop window startup (Windows exe):**
+1. `aegis_launcher.py` calls `desktop.setup_stdio()`: with no console, `sys.stdout`/`sys.stderr` are None, which breaks uvicorn (`isatty`) and tqdm, so the log file is dup'ed onto fds 1 and 2 and set as both streams (llama.cpp's own output lands there too). A parent's handles (test rigs) are left alone
+2. `main()` uses the window when the exe has no console (or `AEGIS_WINDOW=1`), WebView2 is installed (.NET 4.6.2+ and a runtime of version 86+, per user or machine) and neither `AEGIS_BROWSER=1` nor `AEGIS_NO_BROWSER=1` is set. A per-port mutex (`Local\Aegis-GUI-<port>`) turns a second launch on the same port into an "already running" message box (in console mode the same mutex prints the message and waits for a key)
+3. `run_window` shows a splash at once and, on pywebview's worker thread, runs the normal startup with `launch_gui(block=False)` (Gradio's `prevent_thread_lock`, no browser); the splash shows the latest output line (download progress included). Then the window loads `http://127.0.0.1:<port>/`. A `NavigationStarting` handler on the UI thread sends any address outside the app to the default browser (target=_blank links go there through pywebview), and the right-click menu (copy, paste) is turned back on. WebView2 data lives in `data/webview2`
+4. Closing the window calls `demo.close()`: the server's lifespan shutdown runs (mesh, `proactive.aclose()`), then `exit_now` waits (up to 5 s) for any save in progress, closes every SQLite connection (folding the WAL into the database), logs `[exit] N database(s) closed`, flushes and fsyncs the log, and ends the process at once (TerminateProcess, skipping the slow DLL teardown), even if a generation is still running. A fatal startup error shows a message box with a plain explanation (`startup_error_text`: a `config.yaml` syntax error names its line) and the log path; the traceback goes to the log
+5. If the splash does not load within 20 s (WebView2 cannot start), nothing has been started yet: `attach_console()` opens a console (AllocConsole, `CONOUT$` onto fds 1 and 2) and Aegis starts as before, with the browser
 
 ### 9.4 Configuration
 
@@ -489,6 +501,10 @@ python build_executable.py
 
 **"database is locked":**
 - WAL + busy_timeout are applied; if you push heavy parallelism, serialize operations or isolate per-DB operations; ensure DBs are not on NFS
+
+**The desktop window is blank or Aegis "could not start" (exe):**
+- Blank: a missing WebView2 is detected and falls back to the console + browser, so blank means WebView2 is installed but broken; repair or reinstall the Microsoft Edge WebView2 Runtime or set `AEGIS_BROWSER=1`. If it cannot start within 20 s Aegis falls back by itself
+- "could not start" / "already running": see `data/logs/aegis.log`; a second copy needs its own folder and `AEGIS_GUI_PORT`
 
 **Clipboard/window titles missing:**
 - Install optional deps pyperclip, pygetwindow; on Windows, consider pywin32; on macOS, PyObjC frameworks

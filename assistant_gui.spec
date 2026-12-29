@@ -105,6 +105,18 @@ hiddenimports += collect_submodules('ddgs.engines')
 # which loads its protocol classes by name, and the mesh client uses the
 # websockets package's lazily imported asyncio client. List them explicitly.
 hiddenimports += collect_submodules('uvicorn') + collect_submodules('websockets')
+# Aegis's own window (src/ui/desktop.py): pywebview on WinForms + Edge
+# WebView2. Its platform module is imported by name at start, so list the
+# submodules; skip the backends Aegis never uses (Qt, GTK, macOS, CEF,
+# Android). pywebview's own hook adds WebView2Loader / Microsoft.Web.WebView2
+# DLLs and its js; hooks-contrib covers pythonnet (clr) and clr_loader.
+_WEBVIEW_UNUSED = ('qt', 'gtk', 'cocoa', 'cef', 'android')
+import sys as _wsys
+if _wsys.platform == 'win32':  # the window is Windows-only (requirements.txt markers)
+    hiddenimports += collect_submodules(
+        'webview',
+        filter=lambda n: not any(n.startswith('webview.platforms.' + p) for p in _WEBVIEW_UNUSED))
+    hiddenimports += ['clr', 'clr_loader', 'pythonnet']
 
 for _pkg in ('gradio', 'gradio_client', 'safehttpx', 'groovy'):
     _d, _b, _h = collect_all(_pkg)
@@ -121,7 +133,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # GUI toolkits pywebview could use but Aegis does not: keeps them out of
+    # the exe even if one happens to be installed in the build venv.
+    excludes=['PySide6', 'PyQt5', 'PyQt6', 'gi', 'cefpython3']
+             + ['webview.platforms.' + p for p in _WEBVIEW_UNUSED],
     noarchive=False
 )
 
@@ -168,7 +183,11 @@ exe = EXE(
     a.datas,
     [],
     name='Aegis',
-    console=True,
+    # Windows: no console window. Aegis opens its own window (src/ui/desktop.py);
+    # when that is not possible it falls back to a console + browser, opening
+    # the console itself (AllocConsole), so the classic behaviour is kept.
+    # macOS/Linux keep the terminal: the window is Windows-only.
+    console=_sys.platform != 'win32',
     upx=False,
     version=version_resource,
     icon=_icon,

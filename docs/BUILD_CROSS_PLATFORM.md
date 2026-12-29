@@ -58,6 +58,10 @@ Apple Silicon macOS. The spec bundles trafilatura's data files and the
 `ddgs.engines` modules, and lists the `uvicorn` and `websockets` submodules
 used by collaboration, on every platform; no extra step is needed.
 
+Aegis's own desktop window is Windows-only: the `pywebview` packages in
+`requirements.txt` are marked for Windows and are not installed here, and the
+macOS/Linux build keeps its terminal and opens the browser as before.
+
 Notes specific to Linux:
 
 - PyInstaller does not embed an icon into a Linux ELF binary. If you want a

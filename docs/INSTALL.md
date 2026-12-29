@@ -135,8 +135,8 @@ What it does:
 - Checks for Python 3.13.12 via the py launcher.
 - Creates the venv and upgrades pip, then pins setuptools below 82.
 - Installs torch and llama-cpp-python from their CPU wheel indexes.
-- Installs the rest of requirements.txt with --only-binary :all: so a package with no wheel fails immediately instead of trying to compile. A scoped exception is used for pygetwindow and pyrect, which are pure-Python sdist-only packages.
-- Builds with PyInstaller using assistant_gui.spec.
+- Installs the rest of requirements.txt with --only-binary :all: so a package with no wheel fails immediately instead of trying to compile. A scoped exception is used for pygetwindow, pyrect and proxy_tools (used by pywebview), which are pure-Python sdist-only packages.
+- Builds with PyInstaller using assistant_gui.spec, without a console (`console=False`): the exe opens Aegis in its own window (pywebview with Microsoft Edge WebView2) and, when WebView2 is missing, opens a console window and the browser itself, as earlier versions did.
 - Copies config.yaml next to the executable.
 
 The build does not bundle the models or data folders. They are created next to the executable at runtime, and the default model downloads on first launch. The executable anchors all of its paths (models, data, config.yaml) to its own folder, so it works regardless of which directory you launch it from.
@@ -162,11 +162,12 @@ Or run the built executable from the dist folder.
 What happens on first run:
 1. Model download (a few minutes): both models download into the models folder - the default (Llama-3.2-3B-Instruct-Q4_K_M.gguf, about 2 GB) and the large (Mistral-7B-Instruct-v0.3-Q4_K_M.gguf, about 4 GB), roughly 6 GB total. Only the active model is loaded into memory; the other stays on disk until you switch to it.
 2. Embedding model download (a minute or two): a small sentence-transformers model downloads.
-3. The server starts and your browser opens to http://127.0.0.1:7860.
+3. The server starts. The executable shows the app in its own window, after a Starting Aegis screen that shows the progress; run from source (or without WebView2), your browser opens to http://127.0.0.1:7860.
 
 If you have already placed the GGUF files in the models folder, no download happens.
 
 ### Expected console messages (safe to ignore)
+When the executable runs in its own window these lines go to `data/logs/aegis.log` next to `Aegis.exe` instead (when the log passes 2 MB it is kept as `aegis.log.1` at the next start).
 ```
 ggml_vulkan: Found 1 Vulkan devices:
 [hardware] CPU threads: ... | RAM: ... | GPU: ... | llama backend: ...
@@ -275,6 +276,12 @@ This was a Gradio 4 / pydantic incompatibility. The project is on Gradio 5, whic
 ### "No module named 'audioop'"
 Python 3.13 removed the audioop standard-library module. It is supplied by audioop-lts, which Gradio pulls in. Install from the pinned requirements.txt in a clean venv.
 
+### The Aegis window is blank, or "Aegis could not start"
+When WebView2 is missing, Aegis uses the console and browser instead, so a blank window means WebView2 is installed but broken: repair or reinstall the Microsoft Edge WebView2 Runtime, or start with `AEGIS_BROWSER=1` to use the browser (`$env:AEGIS_BROWSER = "1"; .\Aegis.exe` in PowerShell). "Aegis could not start" says what went wrong (a `config.yaml` error names its line); the full output, traceback included, is in `data/logs/aegis.log`.
+
+### "Aegis is already running"
+Another copy already uses that port (in the window version a box says so; in the console version the console says so and waits for a key). Use the open copy, or start a second copy from its own folder with another `AEGIS_GUI_PORT` (see "Two instances on one PC").
+
 ### "Database is locked"
 Close all Aegis windows and remove the SQLite side files, then restart:
 ```bash
@@ -341,7 +348,7 @@ Use `--host 0.0.0.0` (with the firewall rule above) to serve other machines. The
 #### Two instances on one PC
 To try collaboration on one computer, run two copies of Aegis, each from its own folder (its own `config.yaml`, `data` and identity keys; for `Aegis.exe`, copy the whole folder). Both use port 7860 by default, so start the second one on another port. Two environment variables control this:
 - `AEGIS_GUI_PORT`: the port the app listens on (default `7860`). The app is then at `http://127.0.0.1:<port>`.
-- `AEGIS_NO_BROWSER=1`: do not open the browser at startup (open the address yourself).
+- `AEGIS_NO_BROWSER=1`: do not open the browser at startup (and, for the exe, no window); open the address yourself.
 
 ```bash
 # Windows (PowerShell), in the second copy's folder
@@ -351,7 +358,13 @@ $env:AEGIS_GUI_PORT = "7870"
 # macOS/Linux
 AEGIS_GUI_PORT=7870 python -m src.main_gui
 ```
-Let only one copy host the relay; the other keeps **Relay address** at `ws://127.0.0.1:7861`. Assistant settings > Advanced (restart required) shows the port each copy is using.
+Let only one copy host the relay; the other keeps **Relay address** at `ws://127.0.0.1:7861`. Assistant settings > Advanced (restart required) shows the port each copy is using. Each copy opens its own window. Starting a copy on a port another copy already uses shows "Aegis is already running" and exits (in a box in the window version; in the console version the console shows it and waits for a key).
+
+### Window or browser
+On Windows the executable opens Aegis in its own window (Microsoft Edge WebView2, part of Windows 10 and 11) and falls back to a console window plus the browser when WebView2 is missing or cannot start (after about 20 seconds). Links that leave the app open in the default browser. Closing the window shuts Aegis down cleanly. Environment variables:
+- `AEGIS_BROWSER=1`: use the console and the browser, as earlier versions did.
+- `AEGIS_NO_BROWSER=1`: no window and no browser (open the address yourself).
+- `AEGIS_WINDOW=1`: use the window when running from source (`python -m src.main_gui`), which otherwise uses the browser.
 
 ### Headless Mode
 Run without a GUI:
