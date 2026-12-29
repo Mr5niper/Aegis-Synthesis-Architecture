@@ -283,12 +283,13 @@ goto :llama_done
 ::    them. --only-binary :all: forbids ANY source build: a package with no
 ::    cp313 wheel fails fast ("no matching distribution") instead of invoking
 ::    a C compiler (which is what caused the scikit-learn/numpy stdalign.h fail).
-::    EXCEPTION: pygetwindow and pyrect are pure-Python and ship ONLY as
-::    sdists (no wheel exists, any version). --no-binary pygetwindow,pyrect
-::    lets just those two install from sdist (a plain .py copy, no compiler),
-::    while every C-extension package still must be a prebuilt wheel.
+::    EXCEPTION: pygetwindow, pyrect and proxy_tools (used by pywebview) are
+::    pure-Python and ship ONLY as sdists (no wheel exists, any version).
+::    --no-binary pygetwindow,pyrect,proxy_tools lets just those install from
+::    sdist (a plain .py copy, no compiler), while every C-extension package
+::    still must be a prebuilt wheel.
 echo [STEP 6/7] Installing remaining dependencies from requirements.txt...
-pip install --no-cache-dir --only-binary :all: --no-binary pygetwindow,pyrect -r requirements.txt
+pip install --no-cache-dir --only-binary :all: --no-binary pygetwindow,pyrect,proxy_tools -r requirements.txt
 if errorlevel 1 (
     echo [ERROR] Failed to install dependencies from requirements.txt.
     goto :error

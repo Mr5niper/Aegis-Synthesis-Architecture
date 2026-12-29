@@ -44,7 +44,154 @@ class AsyncLocalLLM:
     def is_loaded(self) -> bool:
         return getattr(self, "_llm", None) is not None
 
-    def _generate_blocking(self, prompt: str, max_tokens: int, temperature: float = 0.6, top_p: float = 0.9, top_k: int = 40, repeat_penalty: float = 1.1, stop: Optional[List[str]] = None) -> str:
+    # --- System-message support -------------------------------------------
+    # Some chat formats silently drop the system message (llama-cpp's
+    # "mistral-instruct" formatter) or reject it (Mistral v0.3's own GGUF
+    # template). Then the system prompt, RAG and fetched web text would never
+    # reach the model. Detect this once by rendering a probe through the same
+    # formatter create_chat_completion uses, and if the system text does not
+    # survive, fold it into the user turn instead.
+    _SYS_PROBE = "AEGIS_SYSTEM_PROBE_7f3"
+
+    def _chat_formatter(self):
+        """The formatter create_chat_completion will use, or None if unknown."""
+        from llama_cpp import llama_chat_format as lcf
+        llm = self._llm
+        if getattr(llm, "chat_handler", None) is not None:
+            return None  # custom handler: cannot inspect it
+        name = getattr(llm, "chat_format", None) or ""
+        if name.startswith("chat_template."):
+            key = ("tokenizer.chat_template" if name == "chat_template.default"
+                   else "tokenizer." + name)
+            tmpl = (llm.metadata or {}).get(key)
+            if not tmpl:
+                return None
+            def tok_text(tid):
+                return llm._model.token_get_text(tid) if tid != -1 else ""
+            return lcf.Jinja2ChatFormatter(template=tmpl, eos_token=tok_text(llm.token_eos()),
+                                           bos_token=tok_text(llm.token_bos()))
+        return getattr(lcf, "format_" + name.replace("-", "_"), None)
+
+    def _system_supported(self) -> bool:
+        """True if the active chat format keeps a system message. Cached."""
+        cached = getattr(self, "_sys_ok", None)
+        if cached is not None:
+            return cached
+        ok = True
+        try:
+            fmt = self._chat_formatter()
+            if fmt is not None:
+                try:
+                    r = fmt(messages=[{"role": "system", "content": self._SYS_PROBE},
+                                      {"role": "user", "content": "hi"}])
+                    ok = self._SYS_PROBE in r.prompt
+                except Exception:
+                    ok = False  # the template rejects a system role
+            else:
+                ok = getattr(self._llm, "chat_format", None) != "mistral-instruct"
+        except Exception as e:
+            print(f"[llm] system-message probe failed ({e!r}); assuming supported")
+            ok = True
+        self._sys_ok = ok
+        print(f"[llm] chat format {getattr(self._llm, 'chat_format', None)!r}: "
+              f"system message {'kept' if ok else 'NOT kept -> folding it into the user turn'}")
+        return ok
+
+    @staticmethod
+    def _fold_system(messages: List[dict]) -> List[dict]:
+        """Move the system message's content into the latest user turn (as
+        Mistral's own template does), so a format without a system role still
+        sees the instructions, RAG and web text next to the question."""
+        if not messages or messages[0].get("role") != "system":
+            return messages
+        sys_c = (messages[0].get("content") or "").strip()
+        rest = [dict(m) for m in messages[1:]]
+        if not sys_c:
+            return rest
+        for m in reversed(rest):
+            if m.get("role") == "user":
+                m["content"] = f"{sys_c}\n\n---\n\n{m.get('content') or ''}"
+                return rest
+        return [{"role": "user", "content": sys_c}] + rest
+
+    # --- Context budgeting -------------------------------------------------
+    # llama.cpp does not trim prompts: a prompt >= n_ctx raises ValueError and
+    # a prompt that leaves less than max_tokens silently cuts the answer short.
+    # _fit_messages trims the messages so prompt + max_tokens fits in n_ctx.
+    _CTX_MARGIN = 64        # template preamble (e.g. Llama 3 date lines) + slack
+    _PER_MSG_TOKENS = 8     # chat-template role/header tokens per message
+    _FIXED_TOKENS = 16      # BOS + assistant header priming the reply
+    _TRUNC_NOTE = " [...trimmed to fit the context window]"
+    _HISTORY_RESERVE = 512  # tokens kept free for recent turns when capping the system text
+
+    def _count(self, text: str) -> int:
+        return len(self._llm.tokenize(text.encode("utf-8"), add_bos=False, special=True))
+
+    def _trim_to(self, text: str, max_tok: int) -> str:
+        """Keep the first max_tok tokens of text (by real tokens, not chars)."""
+        toks = self._llm.tokenize(text.encode("utf-8"), add_bos=False, special=True)
+        if len(toks) <= max_tok:
+            return text
+        keep = max(0, max_tok - self._count(self._TRUNC_NOTE))
+        head = self._llm.detokenize(toks[:keep]).decode("utf-8", errors="ignore")
+        return head + self._TRUNC_NOTE
+
+    def _fit_messages(self, messages: List[dict], max_tokens: int,
+                      info: Optional[dict] = None) -> List[dict]:
+        """Return a copy of messages whose prompt fits n_ctx - max_tokens - margin.
+
+        Expects [system, *history, user] (build_answer_messages). Order:
+          1. cap the system message (it carries the web/page text and RAG,
+             appended last, so trimming its tail shrinks those first) so the
+             user message and a small history reserve still fit (never below
+             half the budget);
+          2. drop the oldest history turns;
+          3. shrink the system message further, down to what is left;
+          4. last resort: trim the current user message.
+        """
+        msgs = [dict(m) for m in messages]
+        if info is not None:
+            info["dropped"] = 0  # history messages dropped from the front
+        budget = int(self.n_ctx) - int(max_tokens or 0) - self._CTX_MARGIN
+        if budget <= 0 or not msgs:
+            return msgs
+        sizes = [self._count(m.get("content") or "") + self._PER_MSG_TOKENS for m in msgs]
+        total = lambda: sum(sizes) + self._FIXED_TOKENS
+        before = total()
+        if before <= budget:
+            return msgs
+
+        has_sys = msgs[0].get("role") == "system"
+        if has_sys:  # 1. cap web text / RAG first
+            cap = max(budget // 2, budget - sizes[-1] - self._HISTORY_RESERVE, 1)
+            if sizes[0] > cap:
+                msgs[0]["content"] = self._trim_to(msgs[0]["content"], cap - self._PER_MSG_TOKENS)
+                sizes[0] = self._count(msgs[0]["content"]) + self._PER_MSG_TOKENS
+        first_hist = 1 if has_sys else 0
+        dropped = 0
+        while total() > budget and len(msgs) - first_hist > 1:  # 2. oldest history
+            msgs.pop(first_hist); sizes.pop(first_hist); dropped += 1
+            # Keep history starting on a user turn: strict templates (Mistral)
+            # reject a conversation that does not alternate user/assistant.
+            while len(msgs) - first_hist > 1 and msgs[first_hist].get("role") == "assistant":
+                msgs.pop(first_hist); sizes.pop(first_hist); dropped += 1
+        if total() > budget and has_sys:  # 3. shrink system further
+            room = budget - (total() - sizes[0]) - self._PER_MSG_TOKENS
+            msgs[0]["content"] = self._trim_to(msgs[0]["content"], max(room, 0))
+            sizes[0] = self._count(msgs[0]["content"]) + self._PER_MSG_TOKENS
+        if total() > budget:  # 4. the user message itself is too long
+            room = budget - (total() - sizes[-1]) - self._PER_MSG_TOKENS
+            msgs[-1]["content"] = self._trim_to(msgs[-1]["content"], max(room, 0))
+            sizes[-1] = self._count(msgs[-1]["content"]) + self._PER_MSG_TOKENS
+        if info is not None:
+            info["dropped"] = dropped
+        print(f"[ctx] prompt ~{before} tok > budget {budget} (n_ctx {self.n_ctx}, "
+              f"max_tokens {max_tokens}); dropped {dropped} history turn(s) -> ~{total()} tok")
+        return msgs
+
+    def _generate_blocking(self, prompt: str, max_tokens: int, temperature: float = 0.6, top_p: float = 0.9, top_k: int = 40, repeat_penalty: float = 1.1, stop: Optional[List[str]] = None, grammar=None) -> str:
+        # grammar: optional llama_cpp.LlamaGrammar that constrains the output
+        # (e.g. to a JSON schema). None = unconstrained, as before.
         stop = stop or ["\nUser:", "\nSystem:"]
         out = self._llm(
             prompt=prompt,
@@ -56,13 +203,30 @@ class AsyncLocalLLM:
             stop=stop,
             echo=False,
             stream=False,
+            grammar=grammar,
         )
         return out["choices"][0]["text"]
 
     async def generate_async(self, *args, **kwargs) -> str:
         async with self._sem:
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(None, lambda: self._generate_blocking(*args, **kwargs))
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(None, lambda: self._generate_blocking(*args, **kwargs))
+            # If the caller is cancelled (Stop button, proactive agents turned
+            # off, shutdown), llama.cpp keeps running in its thread. Hold the
+            # semaphore until that thread is done, or the next call (or a
+            # model unload) would touch the non-reentrant model concurrently.
+            cancelled = False
+            while True:
+                try:
+                    result = await asyncio.shield(fut)
+                    break
+                except asyncio.CancelledError:
+                    if fut.done():
+                        raise
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError()
+            return result
 
     async def _stream_tokens(
         self,
@@ -113,6 +277,22 @@ class AsyncLocalLLM:
                                 break
                         except Exception:
                             break
+                except Exception as e:
+                    # A failed generation (e.g. llama.cpp's "Requested tokens
+                    # exceed context window" ValueError) used to be swallowed
+                    # here, leaving an empty reply. Log it and tell the user.
+                    import traceback
+                    print(f"[llm] generation failed: {e!r}")
+                    traceback.print_exc()
+                    if "context window" in str(e):
+                        msg = ("[Sorry, that request was too long for the model's context "
+                               "window. Try a shorter message or start a new chat.]")
+                    else:
+                        msg = f"[Sorry, the model failed to generate a reply: {e}]"
+                    try:
+                        asyncio.run_coroutine_threadsafe(_offer(msg), loop).result(timeout=5)
+                    except Exception:
+                        pass
                 finally:
                     try:
                         asyncio.run_coroutine_threadsafe(_offer(end_sentinel), loop).result(timeout=5)
@@ -168,7 +348,8 @@ class AsyncLocalLLM:
         self,
         messages: List[dict], max_tokens: int, temperature: float = 0.6, top_p: float = 0.9,
         top_k: int = 40, repeat_penalty: float = 1.1,
-        stop: Optional[List[str]] = None, cancel_event: Optional[asyncio.Event] = None
+        stop: Optional[List[str]] = None, cancel_event: Optional[asyncio.Event] = None,
+        fit_info: Optional[dict] = None,
     ) -> AsyncGenerator[str, None]:
         """Chat-completion streaming. Uses the model's built-in chat template
         (Llama/Mistral special tokens) via create_chat_completion, so the model
@@ -176,8 +357,15 @@ class AsyncLocalLLM:
         token instead of running on into a fake transcript. This is the correct
         home for the final answer generation."""
         def run_stream():
+            # Fit the prompt into n_ctx here, in the worker thread under the
+            # semaphore, since tokenize() touches the (non-reentrant) model.
+            fitted = self._fit_messages(messages, max_tokens, fit_info)
+            # Fold AFTER fitting: the budget already counts the system text, and
+            # folding first would put it in a history turn the fitter may drop.
+            if not self._system_supported():
+                fitted = self._fold_system(fitted)
             return self._llm.create_chat_completion(
-                messages=messages, max_tokens=max_tokens, temperature=temperature,
+                messages=fitted, max_tokens=max_tokens, temperature=temperature,
                 top_p=top_p, top_k=top_k, repeat_penalty=repeat_penalty,
                 stop=stop, stream=True,
             )

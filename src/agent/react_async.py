@@ -1,11 +1,10 @@
 import json
 import asyncio
 from typing import AsyncGenerator, Optional
-from pydantic import ValidationError
 from ..core.llm_async import AsyncLocalLLM
-from ..core.prompt import react_step_prompt, final_answer_prompt, build_answer_messages
-from ..core.schemas import ToolCall
+from ..core.prompt import build_answer_messages
 from ..tools.registry_async import AsyncToolRegistry
+from ..internet.fetch import extract_relevant
 from ..memory.vector_store import LiteVectorStore
 from ..memory.conversation_store import ConversationMemory
 from ..memory.graph_crdt import LWWGraph
@@ -14,6 +13,7 @@ from ..core.user_profile import UserProfile
 from ..learning.style_adapter import StyleAdapter
 
 import datetime as _datetime
+import time as _time
 
 def _date_preamble() -> str:
     """A one-line statement of today's real date, prepended to the system
@@ -65,66 +65,197 @@ _ANSWER_STOP = [
     "\nObservation:", "\nAction:", "\nThinking:", "\nThought:",
 ]
 
-# Signals that a message needs the full ReAct pipeline (tools/RAG). If NONE of
-# these are present and the message is short, we take the fast path: a single
-# streamed generation with no routing call, no RAG retrieval, and no fact
-# distillation. This is what makes a plain "hello" fast instead of running
-# three sequential model calls.
 import re as _re
 
 # Matches an http/https URL anywhere in a message. Used so that when the user
 # pastes a link ("go to this page: https://..."), the program fetches THAT page
 # directly instead of sending the whole sentence to a search engine.
-_URL_RE = _re.compile(r"https?://[^\s<>\"')]+", _re.IGNORECASE)
+_URL_RE = _re.compile(r"https?://[^\s<>\"']+", _re.IGNORECASE)
+
+# Matches a bare domain with no scheme ("espn.com", "www.x.org/page"). Only
+# well-known TLDs count, so "e.g.", "file.txt" or "readme.md" are not domains.
+# A "www." prefix is accepted with any alphabetic TLD. The TLD must be written
+# in lowercase ("ESPN.com" matches; "Microsoft.NET" / "ASP.NET" do not).
+# Emails, Windows paths (C:\x.com) and dotted parts of longer tokens are
+# excluded by the look-behind.
+_BARE_TLDS = (
+    "com|org|net|edu|gov|mil|int|io|co|ai|app|dev|info|biz|me|tv|gg|ly|xyz|"
+    "news|tech|site|online|blog|wiki|store|shop|cloud|uk|us|ca|de|fr|jp|au|"
+    "nz|ie|nl|es|it|se|no|fi|dk|ch|at|be|pl|br|in|ru|cn|kr|eu"
+)
+_BARE_DOMAIN_RE = _re.compile(
+    r"(?<![\w@./:\\-])"
+    r"(?:(?i:www)\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[a-z]{2,24}"
+    r"|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:" + _BARE_TLDS + r"))"
+    r"(?::\d{1,5})?"
+    r"(?:/[^\s<>\"')]*)?"
+    r"(?![\w-])")
+
+# "What is the latest/current/stable version (or release) of X?" -- the small
+# model reliably answers search=false for these (it believes it knows), and
+# prompt examples did not fix it, so _decide_web overrides a NO when the
+# message pairs one of these words with version/release within a few words.
+_VERSION_Q_RE = _re.compile(
+    r"\b(latest|newest|current|most recent|stable)\b\W+(?:\w+\W+){0,5}?(version|release)s?\b"
+    r"|\b(version|release)s?\b\W+(?:\w+\W+){0,3}?(is|are)\W+(the\W+)?(latest|newest|current|most recent)\b",
+    _re.IGNORECASE)
+
+# Research digest entries look like "[3] Title\nURL: https://...\n<body>",
+# where <body> starts with "(could not read ...", "(page did not load ...",
+# or "Search snippet: ..." when the page itself was NOT read.
+_DIGEST_ENTRY_RE = _re.compile(r"^\[(\d+)\] (.*)\nURL: (\S*)\n(.*)$", _re.MULTILINE)
+_MAX_SOURCES = 5
+
+
+def _sources_read(observations: str) -> list:
+    """(title, url) pairs for the pages whose text was actually read into
+    `observations`: the single fetched page, or the research results that were
+    read (not the ones only listed with a snippet or an error). The program
+    appends these as the answer's "Sources:" list, so citations can only name
+    pages that were really retrieved."""
+    obs = observations or ""
+    if obs.startswith("Fetched page: "):
+        url = obs.split("\n", 1)[0][len("Fetched page: "):].strip()
+        return [(url, url)] if url else []
+    out = []
+    for _n, title, url, body in _DIGEST_ENTRY_RE.findall(obs):
+        body = body.lstrip()
+        # Skip only the exact markers registry_async writes for unread results;
+        # a read page may itself start with "(" ("(CNN) The senate ...").
+        if not url or body.startswith(("(could not read page:", "(page did not load in time)",
+                                       "Search snippet:")):
+            continue
+        if all(u != url for _t, u in out):
+            out.append((title.strip() or url, url))
+        if len(out) >= _MAX_SOURCES:
+            break
+    return out
+
+
+def _format_sources(sources: list) -> str:
+    if not sources:
+        return ""
+    # Some search engines return several titles glued together; a title that
+    # long is noise, so show just the URL.
+    lines = [f"- {t}: {u}" if t and t != u and len(t) <= 100 else f"- {u}"
+             for t, u in sources]
+    return "\n\nSources:\n" + "\n".join(lines)
+
+
+_STREAM_URL_RE = _re.compile(r"https?://\S*", _re.IGNORECASE)
+_URL_TRAIL = ".,;:!?)]>'\""
+
+
+class _UnreadURLFilter:
+    """Streaming filter for the answer text: drops any http(s) URL the model
+    writes that is not one of the pages actually read this turn (a small model
+    sometimes adds links despite being told not to, and they may be invented).
+    URLs that were read are kept. Text is held back only while a possible URL
+    is still being streamed."""
+    _PREFIXES = ("https://", "http://")
+
+    def __init__(self, allowed: set):
+        self.allowed = {u.rstrip("/") for u in allowed if u}
+        self.buf = ""
+
+    def _emit_url(self, raw: str) -> str:
+        # Try the longest form first, trimming trailing punctuation one char
+        # at a time, so a read URL that ends in ')' (Wikipedia) still matches.
+        url = raw
+        while True:
+            if url.rstrip("/") in self.allowed:
+                return raw
+            if not url or url[-1] not in _URL_TRAIL:
+                break
+            url = url[:-1]
+        # Not read: drop the URL, keep trailing punctuation that is not part
+        # of it (a ')' stays only if it is unbalanced, as in _first_url).
+        url = raw.rstrip(_URL_TRAIL.replace(")", ""))
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1].rstrip(_URL_TRAIL.replace(")", ""))
+        return raw[len(url):]
+
+    def feed(self, tok: str) -> str:
+        self.buf += tok
+        out = []
+        while True:
+            low = self.buf.lower()
+            hits = [j for j in (low.find("https://"), low.find("http://")) if j != -1]
+            if not hits:
+                # Hold back a tail that could be the start of "http(s)://".
+                hold = 0
+                for k in range(min(8, len(low)), 0, -1):
+                    if any(pfx.startswith(low[-k:]) for pfx in self._PREFIXES):
+                        hold = k
+                        break
+                cut = len(self.buf) - hold
+                out.append(self.buf[:cut])
+                self.buf = self.buf[cut:]
+                return "".join(out)
+            i = min(hits)
+            end = i + _STREAM_URL_RE.match(self.buf, i).end() - i
+            out.append(self.buf[:i])
+            if end >= len(self.buf):          # the URL may continue in the next token
+                self.buf = self.buf[i:]
+                return "".join(out)
+            out.append(self._emit_url(self.buf[i:end]))
+            self.buf = self.buf[end:]
+
+    def flush(self) -> str:
+        rest, self.buf = self.buf, ""
+        m = _STREAM_URL_RE.match(rest)
+        return self._emit_url(m.group(0)) + rest[m.end():] if m else rest
+
 
 def _first_url(text: str) -> Optional[str]:
     """Return the first http(s) URL in the text, or None. Trailing sentence
-    punctuation is trimmed so 'see https://x.com/page.' yields the clean URL."""
+    punctuation is trimmed so 'see https://x.com/page.' yields the clean URL.
+    A bare domain ('espn.com', 'www.x.org') is also recognized and returned
+    with 'https://' prepended."""
     if not text:
         return None
     m = _URL_RE.search(text)
+    if m:
+        url = m.group(0).rstrip(".,;:!?")
+        # Keep a ')' that closes a '(' inside the URL (Wikipedia's
+        # '.../Python_(programming_language)'); drop one that only closes
+        # the surrounding sentence ('(see https://x.com/a)').
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1].rstrip(".,;:!?")
+        return url
+    m = _BARE_DOMAIN_RE.search(text)
     if not m:
         return None
-    url = m.group(0).rstrip(".,;:!?)")
-    return url
+    return "https://" + m.group(0).rstrip(".,;:!?)")
 
-_TOOL_HINTS = (
-    "http://", "https://", "www.", ".com", ".org", ".net", ".io",
-    "search", "google", "look up", "lookup", "latest", "current",
-    "today", "news", "weather", "price", "stock", "version",
-    "calculate", "compute", "convert", "remember", "fetch", "url",
-    "who is", "what year", "when did", "how much", "how many",
-)
+# Stored assistant turns can end with the one-time web-consent warning or a
+# "(Note: I could not reach the web ...)" / "(Note: I could not read ...)"
+# disclaimer. Fed back as history, those steer new answers into repeating the
+# disclaimer, so they are cut off before a turn is reused.
+_CONSENT_MARK = "\n---\nTo answer that, I can search the web"
+_NOTE_MARKS = ("\n\n(Note: I could not reach the web", "\n\n(Note: I could not read ")
 
-def _needs_full_pipeline(msg: str) -> bool:
-    """Conservative gate. Return True (use full ReAct) whenever there is ANY
-    hint the message might need a tool, is long, contains code, or has math.
-    Only clearly simple, short, conversational messages return False."""
-    if not msg:
-        return False
-    text = msg.strip()
-    low = text.lower()
-    # Long messages: let the full pipeline handle context/tools.
-    if len(text) > 240 or text.count("\n") >= 3:
-        return True
-    # Code fences or obvious code punctuation density.
-    if "```" in text or text.count(";") >= 3 or "def " in low or "import " in low:
-        return True
-    # Arithmetic like 2+2, 45 * 9, 100/4 -> let calc route.
-    if _re.search(r"\d\s*[-+*/^]\s*\d", text):
-        return True
-    # Any tool-hint keyword/substring.
-    if any(h in low for h in _TOOL_HINTS):
-        return True
-    return False
+def _clean_assistant(text: str) -> str:
+    """A stored assistant turn without the consent block / web-failure note."""
+    if not text:
+        return ""
+    cut = text.find(_CONSENT_MARK)
+    if cut != -1:
+        text = text[:cut]
+    for mark in _NOTE_MARKS:
+        cut = text.rfind(mark)
+        if cut != -1:
+            text = text[:cut]
+    return text.strip()
 
 class ReActAgent:
-    def __init__(self, llm: AsyncLocalLLM, tools: AsyncToolRegistry, mem: ConversationMemory, kb: LiteVectorStore, graph: LWWGraph, system_prompt: str, max_steps: int, inbox: MemoryInbox, user_profile: UserProfile, style_adapter: StyleAdapter, distill_facts: bool = True):
+    def __init__(self, llm: AsyncLocalLLM, tools: AsyncToolRegistry, mem: ConversationMemory, kb: LiteVectorStore, graph: LWWGraph, system_prompt: str, max_steps: int, inbox: MemoryInbox, user_profile: UserProfile, style_adapter: StyleAdapter, distill_facts: bool = True, feedback_store=None):
         self.llm, self.tools, self.mem, self.kb, self.graph, self.inbox = llm, tools, mem, kb, graph, inbox
         self.system_prompt, self.max_steps = system_prompt, max_steps
         self.profile = user_profile
         self.style_adapter = style_adapter
         self.distill_facts = distill_facts
+        self.feedback = feedback_store  # FeedbackStore or None
         # Per-session web-search consent, used only when 'Allow all sites' is OFF.
         # _web_consent: session_ids that have granted consent this session.
         # _pending_web: session_id -> the original user question that triggered
@@ -132,6 +263,12 @@ class ReActAgent:
         # question WITHOUT making them type it again.
         self._web_consent = set()
         self._pending_web = {}
+        # session_id -> the pending/running background memory round for that
+        # session (facts + summary; see _after_reply / _memory_round).
+        self._summary_tasks = {}
+        # session_id -> count of user messages received. A memory round only
+        # starts its model calls while this is unchanged, so it yields to the user.
+        self._turn_seq = {}
 
     @staticmethod
     def _is_affirmative(msg: str) -> bool:
@@ -146,70 +283,54 @@ class ReActAgent:
             "yes go ahead", "go for it",
         }
 
-    async def _web_would_help(self, user: str, scratch: str) -> bool:
-        """Ask the model a single, cheap yes/no as a strict 1 or 0: would
-        answering this well benefit from a live web search? This replaces
-        brittle keyword lists with the model's own judgment, and demanding a
-        single digit keeps parsing unambiguous (a plain 'hello' should give 0).
+    # JSON schema for the single web-decision call. Grammar-constrained
+    # decoding (llama.cpp GBNF built from this schema) forces the model to emit
+    # exactly {"search": <bool>, "query": "<text>"}, so there is nothing to
+    # mis-parse. maxLength keeps a runaway query short, and the call's token
+    # limit leaves room for the closed object even at one token per character.
+    _WEB_DECISION_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "search": {"type": "boolean"},
+            "query": {"type": "string", "maxLength": 100},
+        },
+        "required": ["search", "query"],
+    }
+    _web_decision_grammar = None  # built lazily, once, then reused
 
-        Returns True only when the model's first character is '1'; anything else
-        (0, blank, or garbled output) is treated as NO, so it errs toward NOT
-        searching rather than searching on noise.
-        """
-        today = _datetime.datetime.now().strftime("%A, %B %d, %Y")
-        prompt = (
-            f"Today is {today}. You are sorting one user message into 0 or 1.\n\n"
-            f"Answer 0 when the message can be handled from your own knowledge: "
-            f"greetings, chit-chat, opinions, math, writing help, coding, "
-            f"explanations of established concepts, or anything about you.\n"
-            f"Answer 1 ONLY when a good answer needs facts that change over time "
-            f"or that you would not reliably know: current events, news, prices, "
-            f"scores, weather, schedules, releases/versions, or who currently "
-            f"holds a role, or when the user explicitly asks you to search or "
-            f"look something up.\n\n"
-            f"Examples:\n"
-            f"hello -> 0\n"
-            f"how are you -> 0\n"
-            f"thanks -> 0\n"
-            f"what's your name -> 0\n"
-            f"what is 12 * 9 -> 0\n"
-            f"write me a haiku about rain -> 0\n"
-            f"explain how a car engine works -> 0\n"
-            f"who won the blazers game last night -> 1\n"
-            f"latest news on the election -> 1\n"
-            f"current price of bitcoin -> 1\n"
-            f"what's the newest iphone -> 1\n"
-            f"look this up for me -> 1\n\n"
-            f"Recent conversation (context only):\n{scratch or '(none)'}\n\n"
-            f"Message: {user}\n"
-            f"Answer (0 or 1):"
-        )
-        try:
-            txt = (await self.llm.generate_async(prompt, 2, 0.0)).strip()
-        except Exception as e:
-            print(f"[web?] classifier error: {type(e).__name__}: {e}; defaulting to 0 (NO)")
-            return False
-        # Strict: only a leading '1' counts as yes. Everything else -> no.
-        decision = txt[:1] == "1"
-        print(f"[web?] would web help? -> {'YES (1)' if decision else 'NO (0)'} (model said {txt!r})")
-        return decision
+    @classmethod
+    def _decision_grammar(cls):
+        """The LlamaGrammar for _WEB_DECISION_SCHEMA, or None if it cannot be
+        built (the call then runs unconstrained and the parser below copes)."""
+        if cls._web_decision_grammar is None:
+            try:
+                from llama_cpp import LlamaGrammar
+                cls._web_decision_grammar = LlamaGrammar.from_json_schema(
+                    json.dumps(cls._WEB_DECISION_SCHEMA), verbose=False)
+            except Exception as e:  # noqa: BLE001
+                print(f"[web?] could not build decision grammar: {type(e).__name__}: {e}")
+                return None
+        return cls._web_decision_grammar
 
-    async def _build_query(self, user: str, history: list) -> str:
-        """Turn the user's LATEST message into a single standalone web search
-        query. The model writes it itself, resolving references ('it', 'that',
+    async def _decide_web(self, user: str, history: list, summary: str = "") -> tuple:
+        """ONE model call that decides whether a live web search would help AND
+        writes the search query, returned as (search: bool, query: str). This
+        replaces two sequential calls (a 0/1 classifier, then a query writer).
+        The output is constrained by a JSON grammar to
+        {"search": true|false, "query": "..."}.
+
+        The model writes the query itself, resolving references ('it', 'that',
         'they', 'the last game') against the RECENT conversation, so a follow-up
         searches the actual subject rather than its literal words (e.g. "look it
-        up" -> "2026 NBA Finals Game 4 result" instead of the phrase "look it up").
-        This is the assistant deciding what to look up FOR the user.
+        up" -> "2026 NBA Finals Game 4 result" instead of the phrase "look it
+        up"). Only the last few turns are used, so it cannot pull in an unrelated
+        earlier topic.
 
-        Guardrails against the old query-rewriter's failure mode:
-          - only the last few turns are used as context (not the whole history),
-            so it cannot pull in an unrelated earlier topic and mash them together;
-          - the model is told the query is about the LATEST message and to use the
-            conversation only to resolve references;
-          - it must output ONLY the query; and
-          - if the result is empty, over-long, or a non-query, we fall back to the
-            raw message -- so a bad rewrite can never make search worse than before.
+        Fallbacks (kept from the two old calls):
+          - error / unparseable output -> search = False (err toward NOT
+            searching rather than searching on noise);
+          - empty, over-long or non-query query -> the raw message, so a bad
+            rewrite can never make search worse than before.
         """
         recent = ""
         if history:
@@ -217,24 +338,62 @@ class ReActAgent:
             recent = "\n".join(f"{t['role']}: {t['content']}" for t in tail)
         now = _datetime.datetime.now()
         prompt = (
-            f"Today is {now:%A, %B %d, %Y}. Turn the user's latest message into "
-            "ONE web search query that will find what they are asking for right "
-            "now. Use the recent conversation ONLY to resolve references (like "
-            "'it', 'that', 'they', 'the last game'); the query is about the "
-            "LATEST message. If it is about something current or most-recent (who "
-            f"won, latest, current, newest, this season's), put the year {now:%Y} "
-            "in the query so the results are up to date, not from an earlier year. "
-            "Keep it to a few keywords. Output ONLY the query -- no quotes, no "
-            "label, no explanation.\n\n"
-            f"Recent conversation:\n{recent or '(none)'}\n\n"
+            f"Today is {now:%A, %B %d, %Y}. Decide whether answering the user's "
+            f"LATEST message needs a live web search, and if so write the search "
+            f"query.\n\n"
+            f"search=false when the message can be handled from your own "
+            f"knowledge: greetings, chit-chat, opinions, math, writing help, "
+            f"coding, explanations of established concepts, or anything about "
+            f"you.\n"
+            f"search=true ONLY when a good answer needs facts that change over "
+            f"time or that you would not reliably know: current events, news, "
+            f"prices, scores, weather, schedules, releases/versions, or who "
+            f"currently holds a role, or when the user explicitly asks you to "
+            f"search or look something up.\n\n"
+            f"When search=true, query is ONE web search query of a few keywords "
+            f"for what they are asking right now. Use the recent conversation "
+            f"ONLY to resolve references (like 'it', 'that', 'they', 'the last "
+            f"game'); the query is about the LATEST message. If it is about "
+            f"something current or most-recent (who won, latest, current, newest, "
+            f"this season's), put the year {now:%Y} in the query. When "
+            f"search=false, query is \"\".\n\n"
+            f"Examples:\n"
+            f'hello -> {{"search": false, "query": ""}}\n'
+            f'thanks -> {{"search": false, "query": ""}}\n'
+            f'what is 12 * 9 -> {{"search": false, "query": ""}}\n'
+            f'write me a haiku about rain -> {{"search": false, "query": ""}}\n'
+            f'explain how a car engine works -> {{"search": false, "query": ""}}\n'
+            f'who won the blazers game last night -> {{"search": true, "query": "Trail Blazers game result {now:%Y}"}}\n'
+            f'current price of bitcoin -> {{"search": true, "query": "bitcoin price today"}}\n'
+            f'tesla stock price -> {{"search": true, "query": "TSLA stock price today"}}\n'
+            f"what's the newest iphone -> {{\"search\": true, \"query\": \"newest iPhone model {now:%Y}\"}}\n\n"
+            + (f"Summary of earlier conversation:\n{summary}\n\n" if summary else "")
+            + f"Recent conversation:\n{recent or '(none)'}\n\n"
             f"Latest message: {user}\n"
-            "Search query:"
+            f"Answer (JSON):"
         )
         try:
-            q = (await self.llm.generate_async(prompt, 40, 0.0)).strip()
+            txt = (await self.llm.generate_async(
+                prompt, 128, 0.0, grammar=self._decision_grammar())).strip()
         except Exception as e:  # noqa: BLE001
-            print(f"[web?] query-build error: {type(e).__name__}: {e}; using raw message")
-            q = ""
+            print(f"[web?] decision error: {type(e).__name__}: {e}; defaulting to NO search")
+            return False, user
+        try:
+            data = json.loads(_extract_first_json(txt) or "")
+            decision = data.get("search") is True
+            q = data.get("query")
+            q = q if isinstance(q, str) else ""
+        except (ValueError, AttributeError):
+            # Cut off mid-query: the "search" value comes first, so keep it.
+            m = _re.match(r'\s*\{\s*"search"\s*:\s*(true|false)\b', txt)
+            if not m:
+                print(f"[web?] unparseable decision {txt!r}; defaulting to NO search")
+                return False, user
+            decision, q = m.group(1) == "true", ""
+            print(f"[web?] decision cut off; kept search={m.group(1)} from {txt!r}")
+        if not decision and _VERSION_Q_RE.search(user or ""):
+            decision = True  # see _VERSION_Q_RE: known small-model blind spot
+            print("[web?] latest-version question -> overriding NO to YES")
         q = (q.splitlines()[0] if q else "").strip()
         for lead in ("search query:", "search:", "query:"):   # strip an echoed label
             if q.lower().startswith(lead):
@@ -242,10 +401,361 @@ class ReActAgent:
         q = q.strip('"').strip("'").strip("`").strip()
         if (not q) or len(q) > 120 or q.lower() in ("none", "n/a", "search query", "query"):
             q = user  # fall back to the raw message; never worse than before
-        return q
+        print(f"[web?] would web help? -> {'YES' if decision else 'NO'}; "
+              f"query={q!r} (model said {txt!r})")
+        return decision, q
+
+    # Cap on how much of the previous turn's fetched text is fed back into a
+    # follow-up answer. Small on purpose: about 700 tokens, so it fits next to
+    # the system prompt, recent turns and a 512-token reply in a 4096 context.
+    _PRIOR_CONTEXT_CHARS = 2500
+
+    def _prior_context(self, session_id: str, query: str = "") -> str:
+        """The most recent web text saved with one of the last few turns
+        (conversations.context), or "" if none. Never raises. When it is over
+        _PRIOR_CONTEXT_CHARS, keep the passage most relevant to `query` (plus
+        the page header) rather than just the head of the page."""
+        try:
+            ctx = (self.mem.get_last_context(session_id) or "").strip()
+        except Exception as e:  # noqa: BLE001
+            print(f"[web?] could not read prior context: {type(e).__name__}: {e}")
+            return ""
+        if len(ctx) > self._PRIOR_CONTEXT_CHARS:
+            if query:
+                # Small windows, so the best-matching passage is never pushed
+                # past the cap by the page header (works with both the single-
+                # and the multi-window extract_relevant).
+                ctx = extract_relevant(ctx, query, window=750,
+                                       max_chars=self._PRIOR_CONTEXT_CHARS) + " [excerpt]"
+            else:
+                ctx = ctx[:self._PRIOR_CONTEXT_CHARS] + " [truncated]"
+        if ctx:
+            print(f"[web?] feeding back {len(ctx)} chars of previous turn's web content")
+        return ctx
+
+    # --- Conversation memory ----------------------------------------------
+    # History is token-budgeted: up to _HISTORY_ROWS recent turns are offered
+    # and the LLM's context fitter keeps as many of the newest as fit. Turns it
+    # had to drop are folded, AFTER the reply, into a rolling per-session
+    # summary (conversation_summaries) that goes back into the system message
+    # as "Conversation so far:", so older facts and goals are not lost.
+    _HISTORY_ROWS = 40
+    _SUMMARY_MAX_TOKENS = 260     # ~10 short bullets (about 150-250 tokens)
+    _SUMMARY_MAX_BULLETS = 10
+    _SUMMARY_TURN_CHARS = 700     # per-message cap when feeding turns to the summarizer
+    _SUMMARY_BATCH_CHARS = 6000   # new-turn text per summary call (fits a 4096 context)
+    _FACTS_BATCH_CHARS = 3000     # user-message text per facts call
+    _MEMORY_IDLE_SEC = 3.0        # quiet time after a reply before memory work starts
+
+    async def _load_memory(self, session_id: str) -> tuple:
+        """(history, hist_ids, summary, summary_last_id): cleaned chat turns
+        from the last _HISTORY_ROWS rows (oldest first), the conversations.id of
+        each history message, and the session's rolling summary. Does NOT wait
+        for background memory work: the user always goes first. Never raises."""
+        try:
+            rows = self.mem.get_turn_rows(session_id, self._HISTORY_ROWS)
+            summary, last_id = self.mem.get_summary(session_id)
+        except Exception as e:  # noqa: BLE001
+            print(f"[mem] could not load history: {type(e).__name__}: {e}")
+            return [], [], "", 0
+        history, ids = [], []
+        for rid, u, a in rows:
+            a = _clean_assistant(a)
+            if u:
+                history.append({"role": "user", "content": u}); ids.append(rid)
+            if a:
+                history.append({"role": "assistant", "content": a}); ids.append(rid)
+        return history, ids, summary, last_id
+
+    def _after_reply(self, session_id: str, hist_ids: list, summary: str, last_id: int,
+                     fit_info: dict):
+        """If the context fitter dropped turns not yet in memory, schedule a
+        background memory round (facts, then summary). It waits for
+        _MEMORY_IDLE_SEC of quiet first and yields to any new user message;
+        turns it skips stay pending (tracked by the stored row marks) and are
+        picked up by a later round."""
+        try:
+            if not hist_ids:
+                return
+            dropped = int((fit_info or {}).get("dropped", 0))
+            before = hist_ids[dropped] if dropped < len(hist_ids) else hist_ids[-1] + 1
+            facts_mark = self.mem.get_facts_mark(session_id)
+            if not self.mem.get_rows_between(session_id, min(last_id, facts_mark), before):
+                return
+            prev = self._summary_tasks.get(session_id)  # an older round yields by itself (seq check)
+            seq = self._turn_seq.get(session_id, 0)
+            task = asyncio.ensure_future(self._memory_round(session_id, seq, before, prev))
+            self._summary_tasks[session_id] = task
+            # Forget the task once finished (only if it is still the current one).
+            task.add_done_callback(
+                lambda t, sid=session_id: self._summary_tasks.pop(sid, None)
+                if self._summary_tasks.get(sid) is t else None)
+        except Exception as e:  # noqa: BLE001
+            print(f"[mem] could not schedule memory round: {type(e).__name__}: {e}")
+
+    def _user_active(self, session_id: str, seq: int) -> bool:
+        return self._turn_seq.get(session_id, 0) != seq
+
+    async def _memory_round(self, session_id: str, seq: int, before: int, prev=None):
+        """Background memory work for turns with id < before. After
+        _MEMORY_IDLE_SEC of quiet, alternately update the pinned facts (oldest
+        pending user messages) and the summary (oldest pending turns), one
+        bounded batch per call, until nothing is pending. Before EVERY model
+        call it checks for a new user message and, if there is one, stops;
+        whatever is left stays pending (tracked by the stored row marks) for
+        the next quiet moment. A call already running is allowed to finish."""
+        await asyncio.sleep(self._MEMORY_IDLE_SEC)
+        if prev is not None and not prev.done():
+            try:
+                await prev  # never overlap an older round still in a model call
+            except Exception:  # noqa: BLE001
+                pass
+        t0 = _time.monotonic()
+        n_facts = n_sum = 0
+        try:
+            while True:
+                progressed = False
+                # 1. Pinned facts: one batch of the oldest unscanned user messages.
+                if self._user_active(session_id, seq):
+                    break
+                facts_rows = self.mem.get_rows_between(session_id, self.mem.get_facts_mark(session_id), before)
+                users, size, last = [], 0, None
+                for rid, u, _a in facts_rows:
+                    u = (u or "").strip()
+                    if users and size + len(u[:500]) > self._FACTS_BATCH_CHARS:
+                        break
+                    if u:
+                        users.append(u[:500]); size += len(u[:500])
+                    last = rid
+                if last is not None and await self._update_facts(session_id, users):
+                    self.mem.set_facts_mark(session_id, last)
+                    n_facts += len(users); progressed = True
+                # 2. Summary: one batch of the oldest unsummarized turns.
+                if self._user_active(session_id, seq):
+                    break
+                summary, sum_last = self.mem.get_summary(session_id)
+                rows = self.mem.get_rows_between(session_id, sum_last, before)
+                batch, size = [], 0
+                for r in rows:
+                    text = self._summary_turn_text(r)
+                    if batch and size + len(text) > self._SUMMARY_BATCH_CHARS:
+                        break
+                    batch.append((r[0], text)); size += len(text)
+                if batch:
+                    new = await self._summarize(summary, "\n\n".join(t for _, t in batch))
+                    if new:
+                        self.mem.set_summary(session_id, new, batch[-1][0])
+                        n_sum += len(batch); progressed = True
+                if not progressed:
+                    break  # all caught up, or a call failed: retry at the next quiet moment
+        except Exception as e:  # noqa: BLE001
+            print(f"[mem] memory round failed: {type(e).__name__}: {e}")
+        stopped = " (stopped: user is active; the rest stays pending)" if self._user_active(session_id, seq) else ""
+        if n_facts or n_sum or stopped:
+            print(f"[mem] memory round took {_time.monotonic() - t0:.1f}s: facts from {n_facts} "
+                  f"msg(s), summary +{n_sum} turn(s){stopped}")
+
+    def _summary_turn_text(self, row) -> str:
+        _rid, u, a = row
+        def cap(t):
+            t = (t or "").strip()
+            return t if len(t) <= self._SUMMARY_TURN_CHARS else t[:self._SUMMARY_TURN_CHARS] + " ..."
+        return f"User: {cap(u)}\nAssistant: {cap(_clean_assistant(a))}"
+
+    # --- Pinned user facts -------------------------------------------------
+    _FACTS_CAP = 15
+    _FACT_STOP = frozenset((
+        "the", "and", "for", "with", "that", "this", "are", "was", "has", "have",
+        "had", "not", "but", "you", "your", "user", "user's", "they", "them",
+        "their", "his", "her", "she", "him", "its", "will", "want", "wants",
+        "would", "should", "from", "into", "about", "who", "what", "which"))
+
+    def _pinned_facts(self, session_id: str) -> str:
+        """'- key: value' lines for the system message, or "". Never raises."""
+        try:
+            return "\n".join(f"- {k}: {v}" for k, v in self.mem.get_facts(session_id))
+        except Exception as e:  # noqa: BLE001
+            print(f"[mem] could not read facts: {type(e).__name__}: {e}")
+            return ""
+
+    async def _update_facts(self, session_id: str, user_msgs: list) -> bool:
+        """Extract facts the user stated in `user_msgs` and merge them into the
+        pinned list (same key = replaced). Errors leave the list unchanged."""
+        if not user_msgs:
+            return True
+        try:
+            known = self.mem.get_facts(session_id)
+            raw = await self._extract_facts(known, user_msgs)
+            if raw is None:
+                print("[mem] facts call failed; those turns stay pending")
+                return False
+            pairs = self._filter_facts(raw, "\n".join(user_msgs), known)
+            if pairs:
+                self.mem.upsert_facts(session_id, pairs, self._FACTS_CAP)
+            print(f"[mem] facts: +{len(pairs)} from {len(user_msgs)} user message(s): {pairs}")
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"[mem] fact update failed: {type(e).__name__}: {e}")
+            return False
+
+    async def _extract_facts(self, known: list, user_msgs: list) -> str:
+        known_txt = "\n".join(f"{k}: {v}" for k, v in known) or "(none)"
+        msgs_txt = "\n".join(f"- {(m or '')[:500]}" for m in user_msgs)
+        messages = [
+            {"role": "system", "content": (
+                "Extract facts the USER stated about themselves, their people and "
+                "their task: names, people, numbers, dates, places, decisions, "
+                "preferences and constraints. Output ONLY lines of the form "
+                "'key: value', one fact per line. key is 1 to 3 lowercase words "
+                "naming the fact (for example: name, daughter, budget, deadline, "
+                "bed material). Reuse the key of a known fact when the user changes "
+                "it. Use the user's own words and numbers. If the user corrected a "
+                "fact, output only the new value. Include every person mentioned "
+                "and every count (how many). Ignore questions and requests "
+                "that state no fact. If there are no facts, output NONE.\n\n"
+                "Example. User messages:\n- I'm Sam and my son Max hates spiders.\n"
+                "- We bought two pine bookshelves.\nOutput:\nname: Sam\n"
+                "son: Max, hates spiders\nbookshelves: two, pine")},
+            {"role": "user", "content": (
+                f"Known facts:\n{known_txt}\n\nUser messages:\n{msgs_txt}\n\n"
+                f"Output the new or changed facts.")},
+        ]
+        out = ""
+        async for tok in self.llm.stream_chat_async(messages, 160, 0.1, 0.9, 40, 1.1,
+                                                     stop=["\nUser:", "\nAssistant:"]):
+            out += tok
+        return None if out.strip().startswith("[Sorry,") else out
+
+    @classmethod
+    def _filter_facts(cls, raw: str, user_text: str, known: list) -> list:
+        """[(key, value)] from 'key: value' lines, keeping a fact only if all of
+        its numbers and at least one of its content words appear in the user's
+        own messages (so nothing invented is pinned). Unchanged known facts and
+        duplicates are dropped; a later line with the same key wins."""
+        src = user_text.lower()
+        src_nums = {n.replace(",", "") for n in cls._NUM_IN_TEXT.findall(user_text)}
+        known_map = {k: v for k, v in known}
+        out = {}
+        for line in (raw or "").splitlines():
+            line = line.strip().lstrip("-*\u2022 ").strip()
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            k = " ".join(k.lower().replace("_", " ").split())
+            v = v.strip().strip('"').rstrip(".").strip()
+            if not k or not v or len(k) > 40 or len(v) > 150 or v.lower() in ("none", "n/a", "unknown"):
+                continue
+            if any(n.replace(",", "") not in src_nums for n in cls._NUM_IN_TEXT.findall(v)):
+                continue
+            words = [w for w in _re.findall(r"[a-z][a-z'-]{2,}", v.lower()) if w not in cls._FACT_STOP]
+            if words and not any(w in src for w in words):
+                continue
+            if not words and not cls._NUM_IN_TEXT.search(v):
+                continue
+            if known_map.get(k) == v:
+                continue
+            out.pop(k, None)
+            out[k] = v
+        return list(out.items())
+
+    async def _summarize(self, old: str, turns: str) -> str:
+        """One LLM call: old summary + newly dropped turns -> new summary, as
+        '- ' bullet lines. The output is filtered in code (_clean_summary); if
+        nothing usable is left, "" is returned and the old summary is kept."""
+        messages = [
+            {"role": "system", "content": (
+                "You update the running memory of a chat. Output ONLY bullet lines "
+                "starting with '- ', at most 10 bullets, each a short full sentence. "
+                "First what the USER said: who they are, their goals and what they "
+                "are working on now, their decisions, facts and preferences. Then "
+                "things already looked up (with URLs) and open questions. Keep the "
+                "assistant's own suggestions only if the user agreed to them. "
+                "Copy names, numbers and URLs exactly; never add "
+                "anything that was not said. Drop small talk. If a new turn changes "
+                "an old fact, keep only the new value. Never repeat a bullet.")},
+            {"role": "user", "content": (
+                f"CURRENT MEMORY:\n{old or '(empty)'}\n\n"
+                f"NEW TURNS:\n{turns}\n\nWrite the UPDATED MEMORY.")},
+        ]
+        out = ""
+        async for tok in self.llm.stream_chat_async(messages, self._SUMMARY_MAX_TOKENS, 0.2, 0.9, 40, 1.15,
+                                                     stop=["\nUser:", "\nAssistant:"]):
+            out += tok
+        if out.strip().startswith("[Sorry,"):  # generation error surfaced as text
+            return ""
+        cleaned = self._clean_summary(out, old + "\n" + turns)
+        if not cleaned:
+            print(f"[mem] summary output unusable, keeping old summary: {out[:160]!r}")
+        return cleaned
+
+    _URL_IN_TEXT = _re.compile(r"(?:https?://|www\.)\S+", _re.IGNORECASE)
+    _NUM_IN_TEXT = _re.compile(r"\d[\d,.:/-]*\d|\d")
+
+    @classmethod
+    def _clean_summary(cls, raw: str, source: str) -> str:
+        """Keep only '- ' bullets; drop any bullet with a URL or number that is
+        not in the source text (a small model's invented detail), duplicates,
+        and anything past _SUMMARY_MAX_BULLETS."""
+        src_low = source.lower()
+        src_nums = {n.rstrip(".,") for n in cls._NUM_IN_TEXT.findall(source)}
+        bullets, seen = [], set()
+        for line in (raw or "").splitlines():
+            line = line.strip()
+            if line[:2] in ("- ", "* ", "\u2022 "):
+                text = line[2:].strip()
+            else:
+                continue
+            if not text or text.endswith(":"):
+                continue  # empty or a heading with its items on other lines
+            if any(u.rstrip(".,;:)").lower() not in src_low for u in cls._URL_IN_TEXT.findall(text)):
+                continue
+            if any(n.rstrip(".,") not in src_nums for n in cls._NUM_IN_TEXT.findall(text)):
+                continue
+            key = text.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            bullets.append("- " + text)
+            if len(bullets) >= cls._SUMMARY_MAX_BULLETS:
+                break
+        return "\n".join(bullets)
+
+    # Share of the context window the feedback block may use (it is also the
+    # first thing the context fitter trims, being last in the system message).
+    _FEEDBACK_CTX_SHARE = 0.15
+
+    def _profile_addon(self) -> str:
+        """The user profile's prompt text, unless Use my profile
+        (user_profile.enabled) is off; read every turn, so it applies live."""
+        up = getattr(getattr(self.tools, "cfg", None), "user_profile", None)
+        if up is not None and not getattr(up, "enabled", True):
+            return ""
+        return self.profile.get_system_prompt_addon()
+
+    async def _feedback_block(self, user: str) -> str:
+        """Past corrections / ratings on questions similar to this one, as
+        system-message text ('' when off, none similar, or on any error)."""
+        store = self.feedback
+        a = self.tools.cfg.assistant
+        if store is None or not getattr(a, "use_feedback", True):
+            return ""
+        t0 = _time.perf_counter()
+        try:
+            found = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: store.find_similar(user, float(getattr(a, "feedback_min_similarity", 0.75))))
+        except Exception as e:
+            print(f"[feedback] lookup failed: {type(e).__name__}: {e}")
+            return ""
+        n_ctx = int(getattr(self.llm, "n_ctx", 4096) or 4096)
+        block = store.prompt_block(found, max_chars=min(2400, int(n_ctx * self._FEEDBACK_CTX_SHARE) * 4))
+        ms = (_time.perf_counter() - t0) * 1000
+        print(f"[feedback] {len(found['corrections'])} correction(s), {len(found['good'])} good, "
+              f"{len(found['bad'])} bad similar; {len(block)} chars; {ms:.0f} ms")
+        return block
 
     async def _answer_with_research(self, session_id: str, user: str, full_system_prompt: str,
-                                    history: list, rag: str, cancel: asyncio.Event):
+                                    history: list, rag: str, cancel: asyncio.Event,
+                                    search_query: str = "", mem: tuple = ((), "", 0)):
         """Get web content, then stream an answer grounded in it plus local
         knowledge. Enforced in code so the model cannot skip or fake the lookup.
 
@@ -290,10 +800,11 @@ class ReActAgent:
                     obs = page or ""
                 print(f"[web?] fetch_url returned {len(obs)} chars; head={obs[:120]!r}")
             else:
-                # The model writes the search query itself from the conversation,
-                # so a follow-up searches the right SUBJECT (see _build_query). If
-                # it cannot form a good one it falls back to the raw message.
-                search_query = await self._build_query(user, history)
+                # The model wrote the search query itself from the conversation
+                # (in the same call that decided to search, see _decide_web), so
+                # a follow-up searches the right SUBJECT. If it could not form a
+                # good one it fell back to the raw message.
+                search_query = search_query or user
                 print(f"[web?] search query (from conversation): {search_query!r}")
                 obs = await asyncio.wait_for(
                     self.tools.call("research_web", {"query": search_query, "k": 4}), timeout=budget)
@@ -341,18 +852,41 @@ class ReActAgent:
         # them), not flattened into the system prompt, so the model attends to it
         # and can refer back to what it already pulled. Same recent window the
         # search-decision classifier reads, so the two stay in sync.
-        messages = build_answer_messages(full_system_prompt, history, rag, observations, user)
+        prior = "" if observations else self._prior_context(session_id, user)
+        hist_ids, summary, sum_last = mem
+        messages = build_answer_messages(full_system_prompt, history, rag, observations, user,
+                                         prior_context=prior, summary=summary,
+                                         facts=self._pinned_facts(session_id),
+                                         feedback=await self._feedback_block(user))
+        fit = {}
+        read = _sources_read(observations)
+        url_filter = _UnreadURLFilter({u for _t, u in read})
         async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1,
-                                                     stop=_ANSWER_STOP, cancel_event=cancel):
+                                                     stop=_ANSWER_STOP, cancel_event=cancel,
+                                                     fit_info=fit):
+            tok = url_filter.feed(tok)
+            if tok:
+                full_answer += tok
+                yield tok
+        tok = url_filter.flush()
+        if tok:
             full_answer += tok
             yield tok
+        sources = _format_sources(read)
+        if sources:
+            yield sources
+            full_answer += sources
         if note:
             yield note
             full_answer += note
         self.mem.add_message(session_id, user, full_answer, context=observations)
+        self._after_reply(session_id, list(hist_ids), summary, sum_last, fit)
         await self._maybe_distill_facts(user, full_answer)
 
     async def run(self, session_id: str, user: str, cancel: asyncio.Event) -> AsyncGenerator[str, None]:
+        # A new user message: any idle background memory round for this
+        # session yields (see _memory_round).
+        self._turn_seq[session_id] = self._turn_seq.get(session_id, 0) + 1
         # 1. Update style model based on user input
         self.style_adapter.analyze_message(user)
 
@@ -386,21 +920,31 @@ class ReActAgent:
             # else: fall through and treat the new message normally.
 
         # 2. Contextual system prompt parts, needed by every branch below.
-        profile_prompt = self.profile.get_system_prompt_addon()
+        profile_prompt = self._profile_addon()
         style_prompt = self.style_adapter.get_adapted_prompt_prefix()
         full_system_prompt = f"{_date_preamble()} {self.system_prompt} {profile_prompt} {style_prompt}".strip()
-        scratch = self.mem.get_recent_context(session_id)   # flat text: the web-need classifier reads this
-        history = self.mem.get_recent_turns(session_id)      # same window as real chat turns: the reply model reads this
+        # Real chat turns (cleaned, up to _HISTORY_ROWS; the context fitter keeps
+        # what fits) plus the rolling summary of older turns. The web decision
+        # and the reply model both read these.
+        history, hist_ids, summary, sum_last = await self._load_memory(session_id)
 
-        # DECIDE WITH JUDGMENT, NOT KEYWORDS: ask the model a single cheap yes/no
+        # DECIDE WITH JUDGMENT, NOT KEYWORDS: ask the model in one cheap call
         # -- would a live web search help answer this? This replaces the old
         # keyword gate. The PROGRAM then controls what happens based on the
         # answer and the web-access setting, so the model never gets to silently
         # refuse to search.
+        # The same single call also writes the search query (see _decide_web).
         #   - resumed_from_consent means the user already said 'yes' to searching
-        #     a prior question, so we skip the classifier and go straight to
-        #     research.
-        web_helps = resumed_from_consent or await self._web_would_help(user, scratch)
+        #     a prior question, so we search regardless of the decision and only
+        #     use the query it wrote.
+        #   - a URL or bare domain in the message means the user wants that
+        #     page, so we skip the decision call and go straight to the direct
+        #     fetch (still subject to the consent gate below).
+        if _first_url(user) is not None:
+            web_helps, search_query = True, user
+        else:
+            web_helps, search_query = await self._decide_web(user, history, summary)
+        web_helps = resumed_from_consent or web_helps
 
         if web_helps:
             # RAG/personal facts still enrich the grounded answer.
@@ -414,7 +958,8 @@ class ReActAgent:
                 # model answers from the results (it cannot skip the search).
                 print("[web?] web allowed -> running research directly")
                 async for tok in self._answer_with_research(
-                        session_id, user, full_system_prompt, history, rag, cancel):
+                        session_id, user, full_system_prompt, history, rag, cancel,
+                        search_query=search_query, mem=(hist_ids, summary, sum_last)):
                     yield tok
                 return
             else:
@@ -423,15 +968,22 @@ class ReActAgent:
                 # next turn resumes via resumed_from_consent above.
                 print("[web?] web would help but access is restricted -> local answer + consent ask")
                 full_answer = ""
-                messages = build_answer_messages(full_system_prompt, history, rag, "", user)
+                messages = build_answer_messages(full_system_prompt, history, rag, "", user,
+                                                 prior_context=self._prior_context(session_id, user),
+                                                 summary=summary,
+                                                 facts=self._pinned_facts(session_id),
+                                                 feedback=await self._feedback_block(user))
+                fit = {}
                 async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1,
-                                                            stop=_ANSWER_STOP, cancel_event=cancel):
+                                                            stop=_ANSWER_STOP, cancel_event=cancel,
+                                                            fit_info=fit):
                     full_answer += tok
                     yield tok
                 warning = self.tools.consent_warning()
                 yield warning
                 self._pending_web[session_id] = user
                 self.mem.add_message(session_id, user, full_answer + warning, context="")
+                self._after_reply(session_id, hist_ids, summary, sum_last, fit)
                 return
 
         # web_helps == False: no web needed. Fast local answer (one generation).
@@ -440,140 +992,29 @@ class ReActAgent:
             yield tok
         return
 
-    async def _run_legacy_react(self, session_id: str, user: str, cancel: asyncio.Event) -> AsyncGenerator[str, None]:
-        # 2. Get contextual system prompt parts (full ReAct path below).
-        profile_prompt = self.profile.get_system_prompt_addon()
-        style_prompt = self.style_adapter.get_adapted_prompt_prefix()
-
-        full_system_prompt = f"{_date_preamble()} {self.system_prompt} {profile_prompt} {style_prompt}".strip()
-
-        scratch = self.mem.get_recent_context(session_id)
-        rag = await asyncio.get_event_loop().run_in_executor(None, self.kb.retrieve_context, user, 3)
-        facts = self.graph.facts_for_prompt(8)
-        if facts: rag = (rag + "\n\nPersonal facts:\n" + facts).strip()
-        observations = []
-        seen_actions = set()  # signatures of (tool, args) already executed
-
-        for step in range(self.max_steps):
-            if cancel.is_set():
-                yield "\n[Stopped by user]\n"; return
-
-            step_prompt = react_step_prompt(full_system_prompt, self.tools.list_tools(), scratch, user)
-            # Hard stop sequences for the router: the model must emit ONE JSON
-            # object and stop. Small models otherwise keep going and hallucinate
-            # a whole fake transcript (Observation:/Assistant:/User: lines, made-
-            # up tool calls and URLs). Stopping on a blank line or any of those
-            # role markers ends generation right after the JSON object.
-            route_stop = ["\n\n", "\nObservation:", "\nAssistant:", "\nUser:", "\nSystem:"]
-            route_text = await self.llm.generate_async(step_prompt, 220, 0.1, 0.9, 40, 1.1, stop=route_stop)
-
-            js = _extract_first_json(route_text.strip())
-            call = None
-            if js:
-                try: call = ToolCall.model_validate(json.loads(js))
-                except ValidationError: pass
-
-            # Visibility: print what the router decided so failures are diagnosable
-            # from the console instead of guessed at. Shows the chosen tool (or
-            # 'none'/unparsed) and the raw router text when nothing parsed.
-            if call and call.tool != "none":
-                print(f"[route] step {step}: tool={call.tool} args={call.args}")
-            else:
-                _parsed = "none" if (call and call.tool == "none") else "UNPARSED"
-                print(f"[route] step {step}: {_parsed} (no tool) :: router said: {route_text.strip()[:160]!r}")
-
-            if not call or call.tool == "none":
-                full_answer = ""
-                sys_with_ctx = full_system_prompt
-                if scratch:
-                    sys_with_ctx = full_system_prompt + "\n\nRecent conversation:\n" + scratch
-                messages = build_answer_messages(sys_with_ctx, [], rag, "\n".join(observations), user)
-                async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1, stop=_ANSWER_STOP, cancel_event=cancel):
-                    full_answer += tok
-                    yield tok
-                self.mem.add_message(session_id, user, full_answer, context="\n".join(observations))
-                await self._maybe_distill_facts(user, full_answer)
-                return
-
-            # Loop guard: if the model picks a tool call it has already run
-            # (same tool + same args), it is stuck repeating itself instead of
-            # answering. Stop iterating and compose the final answer from the
-            # observations gathered so far rather than burning more steps.
-            sig = f"{call.tool}:{json.dumps(call.args, sort_keys=True)}"
-            if sig in seen_actions:
-                break
-            seen_actions.add(sig)
-
-            # The model's step reasoning (rationale) and the raw tool call are
-            # internal scratch-work, NOT part of the user-facing answer. They
-            # used to be streamed into the chat here, which glued a
-            # "Thinking:/Action:" block onto the front of the reply (visible on
-            # any tool-using turn). We deliberately do NOT yield them: the chat
-            # bubble should contain only the final answer. The tool still runs
-            # below, and the rationale/observations still feed the model via the
-            # scratchpad - the user just doesn't see the plumbing.
-
-            # WEB CONSENT GATE (one time per session, only when 'Allow all
-            # sites' is OFF). The router choosing a web tool is the signal that a
-            # search is warranted. If web access is not open and this session has
-            # not yet consented, do NOT search silently: first give the best
-            # local answer so the user is not left waiting, then show the warning
-            # and ask permission once. We remember the original question so a
-            # 'yes' resumes it without re-asking. Enforced here in code, so both
-            # models behave the same regardless of prompt-following.
-            if (call.tool in self.tools.WEB_TOOLS
-                    and not self.tools.web_open()
-                    and session_id not in self._web_consent):
-                # Local-first answer from the model's own knowledge.
-                full_answer = ""
-                sys_with_ctx = full_system_prompt
-                if scratch:
-                    sys_with_ctx = full_system_prompt + "\n\nRecent conversation:\n" + scratch
-                messages = build_answer_messages(sys_with_ctx, [], rag, "\n".join(observations), user)
-                async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1, stop=_ANSWER_STOP, cancel_event=cancel):
-                    full_answer += tok
-                    yield tok
-                # Ask for consent once; remember the question to resume on 'yes'.
-                warning = self.tools.consent_warning()
-                yield warning
-                self._pending_web[session_id] = user
-                self.mem.add_message(session_id, user, full_answer + warning, context="\n".join(observations))
-                return
-
-            obs = await self.tools.call(call.tool, call.args)
-            print(f"[route] ran {call.tool}: {len(obs)} chars returned; head={obs[:120]!r}")
-            observations.append(f"{call.tool} -> {obs[:800]}")
-            scratch += f"\nAssistant: {json.dumps(call.model_dump(exclude_none=True))}\nObservation: {obs}"
-
-        # Reached here by exhausting max_steps or by the loop guard above.
-        # Stream the final answer using whatever observations were gathered.
-        full_answer = ""
-        sys_with_ctx = full_system_prompt
-        if scratch:
-            sys_with_ctx = full_system_prompt + "\n\nRecent conversation:\n" + scratch
-        messages = build_answer_messages(sys_with_ctx, [], rag, "\n".join(observations), user)
-        async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1, stop=_ANSWER_STOP, cancel_event=cancel):
-            full_answer += tok
-            yield tok
-        self.mem.add_message(session_id, user, full_answer, context="\n".join(observations))
-        await self._maybe_distill_facts(user, full_answer)
-
     async def _fast_answer(self, session_id: str, user: str, cancel: asyncio.Event) -> AsyncGenerator[str, None]:
         """Single-generation answer for simple messages. No routing, no RAG, no
         distillation. Still records the turn so conversation history is intact."""
-        profile_prompt = self.profile.get_system_prompt_addon()
+        profile_prompt = self._profile_addon()
         style_prompt = self.style_adapter.get_adapted_prompt_prefix()
         full_system_prompt = f"{_date_preamble()} {self.system_prompt} {profile_prompt} {style_prompt}".strip()
         # Recent conversation as REAL chat turns for continuity (not flattened
         # into the system prompt, where the small model skimmed it), so it can
         # refer back to what was already said; same window the classifier reads.
-        history = self.mem.get_recent_turns(session_id)
-        messages = build_answer_messages(full_system_prompt, history, "", "", user)
+        history, hist_ids, summary, sum_last = await self._load_memory(session_id)
+        messages = build_answer_messages(full_system_prompt, history, "", "", user,
+                                         prior_context=self._prior_context(session_id, user),
+                                         summary=summary,
+                                         facts=self._pinned_facts(session_id),
+                                         feedback=await self._feedback_block(user))
         full_answer = ""
-        async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1, stop=_ANSWER_STOP, cancel_event=cancel):
+        fit = {}
+        async for tok in self.llm.stream_chat_async(messages, 512, 0.6, 0.9, 40, 1.1, stop=_ANSWER_STOP,
+                                                     cancel_event=cancel, fit_info=fit):
             full_answer += tok
             yield tok
         self.mem.add_message(session_id, user, full_answer, context="")
+        self._after_reply(session_id, hist_ids, summary, sum_last, fit)
         # Deliberately NO _maybe_distill_facts here: the fast path is for simple
         # chatter, and distillation is the extra per-turn model call we are
         # avoiding. Fact extraction still runs on full-pipeline turns.

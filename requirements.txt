@@ -31,10 +31,14 @@
 #  dependency. Pinning an older numpy forced a source build and the stdalign.h
 #  failure above, so it is intentionally left to torch.
 #
-#  pydantic, gradio-client, websockets, and audioop-lts are NOT pinned here:
-#  gradio 5.50.0 constrains all of them itself (pydantic<=2.12.3, gradio-client
-#  ==1.14.0, websockets>=13,<16, and audioop-lts for Python 3.13). Pinning them
-#  separately would only risk conflicting with gradio's own requirements.
+#  pydantic, gradio-client, and audioop-lts are NOT pinned here: gradio 5.50.0
+#  constrains them itself (pydantic<=2.12.3, gradio-client==1.14.0, and
+#  audioop-lts for Python 3.13). Pinning them separately would only risk
+#  conflicting with gradio's own requirements.
+#
+#  websockets IS pinned (below, 15.0.1): the mesh imports it directly, and
+#  15.0.1 is the version it was tested with. It is inside gradio's own range
+#  (websockets>=13,<16), so the pin does not conflict.
 #
 #  If installing manually, run those two commands first, then:
 #    pip install -r requirements.txt
@@ -49,7 +53,10 @@ scipy==1.18.0
 # Web & Tools
 requests==2.34.2
 beautifulsoup4==4.15.0
-duckduckgo-search==6.4.2
+# Main-content extraction for fetched pages (src/internet/fetch.py). Pulls in
+# lxml, courlan, htmldate (+ dateparser) -- all publish cp313 Windows wheels.
+trafilatura==2.4.0
+ddgs==9.16.1
 
 # Config & Schemas
 pyyaml==6.0.3
@@ -63,8 +70,22 @@ PyInstaller==6.21.0
 # Proactive Agents
 pyperclip==1.11.0
 pygetwindow==0.0.9
+# Aegis's own window (src/ui/desktop.py): pywebview draws the UI with
+# Microsoft Edge WebView2 (part of Windows 10/11) through WinForms, which
+# needs pythonnet/clr_loader. proxy_tools ships only as an sdist (pure Python),
+# hence --no-binary proxy_tools in BUILD_EXE.bat / build_executable.py.
+# Windows only (the window is used only on Windows; macOS/Linux open the browser).
+# bottle is pywebview's internal static server. typing_extensions, cffi and
+# pycparser are left to the resolver (gradio / pynacl already require them).
+pywebview==6.2.1; sys_platform == "win32"
+pythonnet==3.2.1; sys_platform == "win32"
+clr_loader==0.3.1; sys_platform == "win32"
+bottle==0.13.5; sys_platform == "win32"
+proxy_tools==0.1.0; sys_platform == "win32"
 
 # Secure Mesh Network
 pynacl==1.6.2
 fastapi==0.138.1
 uvicorn==0.49.0
+# Mesh client (src/mesh/p2p.py) and the in-process relay; see the header.
+websockets==15.0.1

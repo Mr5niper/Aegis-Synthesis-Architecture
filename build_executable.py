@@ -220,12 +220,13 @@ def install_dependencies(py: Path, gpu: bool = False):
 
     step("Installing remaining dependencies from requirements.txt")
     # --only-binary :all: forbids ANY source build of C-extension packages, so a
-    # missing wheel fails fast instead of invoking a compiler. pygetwindow and
-    # pyrect are pure-Python sdists with no wheel, so they are allowed to build
-    # from sdist (a plain copy, no compiler) via --no-binary.
+    # missing wheel fails fast instead of invoking a compiler. pygetwindow,
+    # pyrect and proxy_tools (used by pywebview) are pure-Python sdists with no
+    # wheel, so they are allowed to build from sdist (a plain copy, no
+    # compiler) via --no-binary.
     pip_install(py, [
         "--no-cache-dir", "--only-binary", ":all:",
-        "--no-binary", "pygetwindow,pyrect",
+        "--no-binary", "pygetwindow,pyrect,proxy_tools",
         "-r", "requirements.txt",
     ])
 
