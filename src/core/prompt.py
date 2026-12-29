@@ -1,6 +1,6 @@
 def build_answer_messages(system: str, history: list, rag: str, observations: str, user: str,
                           prior_context: str = "", summary: str = "", facts: str = "",
-                          feedback: str = "") -> list:
+                          feedback: str = "", web: str = "") -> list:
     """Build a messages list for the model's native chat template
     (create_chat_completion). This replaces the flat User:/Assistant: string
     format the models were never trained on. history is a list of prior turns
@@ -13,7 +13,10 @@ def build_answer_messages(system: str, history: list, rag: str, observations: st
     are '- key: value' lines the user stated earlier (pinned, never trimmed
     before the web text). feedback is the user's past corrections/ratings on
     similar questions (FeedbackStore.prompt_block); it goes last, so the
-    context fitter trims it first.
+    context fitter trims it first. web is the web capability for a turn with
+    no fresh observations: "on" (web access on, this message needed no
+    search), "off" (master switch off), or "" (unknown, before consent, or
+    the lookup failed), so the model states its capability truthfully.
     """
     style = (
         "You are answering a person in a chat. Reply with a single, direct answer "
@@ -52,7 +55,40 @@ def build_answer_messages(system: str, history: list, rag: str, observations: st
         sys_content += ("\n\nWeb content you fetched earlier in this "
                         "conversation. If the user's message refers back to it, "
                         "answer from it; otherwise ignore it:\n" + prior_context)
-    if not observations:
+    if not observations and web == "on":
+        # Web is on and the decision call judged this message needs no search.
+        # Without this the model claimed it was offline ("I'm not connected to
+        # the internet") when asked whether it can get online.
+        sys_content += ("\n\nWeb access is on: you can look things up, and the "
+                        "program searches the web when a message needs it, but no "
+                        "search was run for this message and none runs during this "
+                        "reply. Never say you are offline, and never say you are "
+                        "searching, will search now, or have looked it up or "
+                        "checked online. If the user asks whether "
+                        "you can get online, or wants something looked up but it "
+                        "is unclear what, say you can and ask what they would like "
+                        "you to look up. If the question needs current information "
+                        "(scores, prices, opening hours, news), say plainly that you "
+                        "have not looked it up and offer to, and do not state such "
+                        "facts from memory. No online sources were given to you, so "
+                        "never say or imply you read any (\"according to online "
+                        "sources\"), and never name or cite a website, source or "
+                        "URL" + (" you did not read above" if prior_context else "")
+                        + " as where your answer came from.")
+    elif not observations and web == "off":
+        sys_content += ("\n\nWeb access is off, so you cannot look anything up"
+                        + (" beyond the earlier web content above" if prior_context else "")
+                        + ". For anything that changes over time (prices, news, "
+                        "scores, weather, software versions, who currently holds "
+                        "a role), say you cannot check live information because "
+                        "web access is off, and that the user can turn it on in "
+                        "the Web Access panel, instead of giving a figure or date. "
+                        "If asked whether you can get online, say web access is off "
+                        "and that it can be turned on in the Web Access panel. "
+                        "Never name or cite a website, source or URL"
+                        + (" you did not read above" if prior_context else "")
+                        + " as where your answer came from.")
+    elif not observations:
         # No live web content this turn (web off, not needed, before consent,
         # or the lookup failed), even when earlier web content is above. Small
         # models otherwise invent current figures and cite sites they never
