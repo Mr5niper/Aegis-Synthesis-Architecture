@@ -189,9 +189,17 @@ class AsyncLocalLLM:
               f"max_tokens {max_tokens}); dropped {dropped} history turn(s) -> ~{total()} tok")
         return msgs
 
-    def _generate_blocking(self, prompt: str, max_tokens: int, temperature: float = 0.6, top_p: float = 0.9, top_k: int = 40, repeat_penalty: float = 1.1, stop: Optional[List[str]] = None, grammar=None) -> str:
+    # generate_async also takes a prompt BUILDER: build(count, budget) -> str,
+    # called here (in the worker thread, under the semaphore, since tokenize()
+    # touches the model) so a raw prompt can be fitted to n_ctx by real tokens.
+    fits_prompts = True
+
+    def _generate_blocking(self, prompt, max_tokens: int, temperature: float = 0.6, top_p: float = 0.9, top_k: int = 40, repeat_penalty: float = 1.1, stop: Optional[List[str]] = None, grammar=None) -> str:
         # grammar: optional llama_cpp.LlamaGrammar that constrains the output
         # (e.g. to a JSON schema). None = unconstrained, as before.
+        if callable(prompt):
+            budget = int(self.n_ctx) - int(max_tokens or 0) - self._CTX_MARGIN
+            prompt = prompt(lambda t: self._count(t) + 1, budget)  # +1: BOS
         stop = stop or ["\nUser:", "\nSystem:"]
         out = self._llm(
             prompt=prompt,
@@ -208,9 +216,87 @@ class AsyncLocalLLM:
         return out["choices"][0]["text"]
 
     async def generate_async(self, *args, **kwargs) -> str:
+        return await self._locked(lambda: self._generate_blocking(*args, **kwargs))
+
+    # --- P(search) for the web decision -----------------------------------
+    # The decision prompt ends where the model writes its JSON. Evaluating it
+    # plus '{"search":' and reading the next-token logits gives P(true) vs
+    # P(false) in one forward pass, so the caller can use a tuned threshold
+    # instead of the sampled answer. logprobs from create_completion need
+    # logits_all=True (about 2 GB of logits at n_ctx 4096), so the logits are
+    # read from the context directly. The query, when wanted, is a second
+    # completion that reuses the evaluated prompt from the KV cache.
+    _DECISION_PREFIX = '{"search":'
+
+    def _prefix_eval(self, tokens) -> None:
+        """Evaluate tokens, reusing the cached prefix (as Llama.generate does)."""
+        llm = self._llm
+        n = 0
+        for a, b in zip(llm._input_ids, tokens[:-1]):
+            if a != b:
+                break
+            n += 1
+        llm.n_tokens = n
+        llm.eval(tokens[n:])
+
+    def _value_ids(self, word: str) -> set:
+        """Token ids that can start `word` right after the prefix (with or
+        without a leading space), for any tokenizer (Llama 3 BPE, Mistral SP)."""
+        base = self._llm.tokenize(self._DECISION_PREFIX.encode("utf-8"), add_bos=False, special=True)
+        ids = set()
+        for w in (" " + word, word):
+            t = self._llm.tokenize((self._DECISION_PREFIX + w).encode("utf-8"), add_bos=False, special=True)
+            if t[:len(base)] == base and len(t) > len(base):
+                ids.add(t[len(base)])
+        return ids
+
+    def _search_prob_blocking(self, prompt, want_query: bool = True, query_max_tokens: int = 48,
+                              threshold: float = 0.5, fresh: bool = True) -> dict:
+        import numpy as np
+        if callable(prompt):   # a builder, fitted to n_ctx by real tokens (see _generate_blocking)
+            budget = int(self.n_ctx) - int(query_max_tokens) - self._CTX_MARGIN
+            prompt = prompt(lambda t: self._count(t) + 1, budget)
+        llm = self._llm
+        toks = llm.tokenize((prompt + self._DECISION_PREFIX).encode("utf-8"), add_bos=True, special=True)
+        if len(toks) >= int(self.n_ctx):
+            raise ValueError(f"Requested tokens ({len(toks)}) exceed context window of {self.n_ctx}")
+        if fresh:   # no KV reuse: exactly repeatable (reuse drifted p_true by up to 0.05)
+            llm.reset()
+        self._prefix_eval(toks)
+        logits = np.ctypeslib.as_array(llm._ctx.get_logits(), shape=(llm.n_vocab(),)).astype(np.float64)
+        probs = np.exp(logits - logits.max())
+        probs /= probs.sum()
+        pt = float(sum(probs[i] for i in self._value_ids("true")))
+        pf = float(sum(probs[i] for i in self._value_ids("false")))
+        p_true = pt / (pt + pf) if pt + pf > 0 else 0.0
+        query = ""
+        if want_query and p_true >= threshold:
+            out = llm(prompt=prompt + self._DECISION_PREFIX + ' true, "query": "',
+                      max_tokens=query_max_tokens, temperature=0.0, top_p=1.0, top_k=1,
+                      repeat_penalty=1.0, stop=['"', "\n"], echo=False, stream=False)
+            query = out["choices"][0]["text"].strip()[:100]
+        return {"p_true": p_true, "mass": pt + pf, "query": query, "prompt_tokens": len(toks)}
+
+    async def search_prob_async(self, prompt, want_query: bool = True, query_max_tokens: int = 48,
+                                threshold: float = 0.5, fresh: bool = True) -> dict:
+        """{"p_true", "mass", "query", "prompt_tokens"} for the web decision.
+        prompt: the decision prompt (ending where the JSON answer starts), or a
+        builder like generate_async takes. mass = P(true)+P(false) before
+        normalizing (low mass = the model wanted to write something else). The
+        query is written only when p_true >= threshold. fresh=True (default)
+        evaluates the whole prompt, so p_true is exactly repeatable and a
+        threshold tuned offline means the same in the app; reusing the KV cache
+        (fresh=False) is slightly faster but moved p_true by up to 0.05 with
+        what ran before. Raises on errors, like generate_async, so the caller
+        keeps its fallbacks."""
+        return await self._locked(lambda: self._search_prob_blocking(
+            prompt, want_query, query_max_tokens, threshold, fresh))
+
+    async def _locked(self, fn):
+        """Run fn in a worker thread while holding the model's semaphore."""
         async with self._sem:
             loop = asyncio.get_running_loop()
-            fut = loop.run_in_executor(None, lambda: self._generate_blocking(*args, **kwargs))
+            fut = loop.run_in_executor(None, fn)
             # If the caller is cancelled (Stop button, proactive agents turned
             # off, shutdown), llama.cpp keeps running in its thread. Hold the
             # semaphore until that thread is done, or the next call (or a
